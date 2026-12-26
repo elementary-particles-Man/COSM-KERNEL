@@ -1,0 +1,49 @@
+pub mod block_device;
+pub mod commit_evidence;
+pub mod cse_storage_bridge;
+pub mod data_id_allocator;
+pub mod db_chunk;
+pub mod evidence_store;
+pub mod fic;
+pub mod fmc_format;
+pub mod folder_policy;
+pub mod frontier_journal;
+pub mod frontier_witness;
+pub mod genesis;
+pub mod genesis_identity;
+pub mod human_operation;
+pub mod j_generation;
+pub mod j_guard;
+pub mod logical_io;
+pub mod map_chunk;
+pub mod metadata_cow;
+pub mod metadata_store;
+pub mod n_control;
+#[cfg(feature = "p3p5_fault_probe")]
+pub mod p3p5_fault_probe;
+pub mod physical_rw_queue;
+pub mod publication;
+pub mod publication_lock;
+pub mod raw_recovery;
+pub mod replica_3n;
+pub mod sjn_pipeline;
+pub mod ssdg;
+pub mod tod;
+pub mod tod_recovery;
+#[cfg(any(
+    feature = "storage-qemu-probe",
+    feature = "storage-qemu-3n-probe",
+    feature = "storage-qemu-3n-verify-probe",
+    feature = "storage-qemu-3n-4096-probe",
+    feature = "storage-qemu-3n-4096-verify-probe",
+    feature = "storage-qemu-3n-queue-probe",
+    feature = "storage-qemu-ssdg-probe",
+    feature = "storage-qemu-p3-p5-integrated-probe",
+    feature = "storage-qemu-p3-p5-recover-probe",
+    feature = "storage-qemu-p3-p5-sjn-human-probe",
+    feature = "storage-qemu-p3-p5-human-commit-probe",
+    feature = "storage-qemu-r06-dual",
+    feature = "storage-qemu-r06-control",
+    feature = "storage-qemu-r06-same-3n"
+))]
+pub mod virtio_blk_pci;

@@ -2,7 +2,7 @@
 
 ## 概要
 TUFF-OS-BAREMETAL は、TUFF-OS の主権を持つ最小限のカーネル・ベースラインです。
-このリポジトリは、Linux ではなく、RADICAL でも LiveUSB でもありません。Rust によって記述された、スクラッチビルドのベアメタル・カーネル（TUFF-KERNEL）を提供します。
+このリポジトリは、Linux ではなく、RADICAL でも LiveUSB でもありません。Rust によって記述された、スクラッチビルドのベアメタル・カーネル（COSM-KERNEL）を提供します。
 
 ## カーネル機能
 現在、以下の機能が実装またはアーキテクチャ・境界として定義されています。
@@ -21,7 +21,7 @@ TUFF-OS-BAREMETAL は、TUFF-OS の主権を持つ最小限のカーネル・ベ
   - ZRAM レイヤ（プロビジョナル）。
 
 ## ディレクトリ構成
-- `TUFF-KERNEL/`: カーネル本体のソースコード。
+- `COSM-KERNEL/`: カーネル本体のソースコード。
   - `src/arch/`: アーキテクチャ固有（x86_64）の実装。
   - `src/boot/`: ブート情報ハンドリング。
   - `src/memory/`: メモリ管理。
@@ -38,7 +38,7 @@ TUFF-OS-BAREMETAL は、TUFF-OS の主権を持つ最小限のカーネル・ベ
 
 ## ビルド & テスト
 ```bash
-cd TUFF-KERNEL
+cd COSM-KERNEL
 # コードフォーマットの確認
 cargo fmt --check
 # ビルドチェック

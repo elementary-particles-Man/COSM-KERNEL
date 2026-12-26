@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-KERNEL_DIR="$REPO_ROOT/TUFF-KERNEL"
+KERNEL_DIR="$REPO_ROOT/COSM-KERNEL"
 DIST_DIR="$REPO_ROOT/dist/latest"
 PROFILE="release"
 IMAGE_SIZE_MB=64
@@ -56,14 +56,14 @@ if [[ "$PROFILE" == "release" ]]; then
     BUILD_ARGS+=(--release)
 fi
 
-echo "Building TUFF-KERNEL ($PROFILE)..."
+echo "Building COSM-KERNEL ($PROFILE)..."
 (
     cd "$KERNEL_DIR"
     cargo "${BUILD_ARGS[@]}"
 )
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$KERNEL_DIR/target}"
-EFI_SOURCE="$TARGET_DIR/x86_64-unknown-uefi/$PROFILE/tuff-kernel.efi"
+EFI_SOURCE="$TARGET_DIR/x86_64-unknown-uefi/$PROFILE/cosm-kernel.efi"
 if [[ ! -f "$EFI_SOURCE" ]]; then
     echo "Expected EFI binary not found: $EFI_SOURCE"
     exit 1
@@ -72,7 +72,7 @@ fi
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR/uefi/EFI/BOOT" "$DIST_DIR/images"
 
-cp "$EFI_SOURCE" "$DIST_DIR/uefi/tuff-kernel.efi"
+cp "$EFI_SOURCE" "$DIST_DIR/uefi/cosm-kernel.efi"
 cp "$EFI_SOURCE" "$DIST_DIR/uefi/EFI/BOOT/BOOTX64.EFI"
 
 INSTALLER_IMAGE="$DIST_DIR/images/tuff-os-installer.img"

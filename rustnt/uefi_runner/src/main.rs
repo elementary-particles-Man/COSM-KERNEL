@@ -519,6 +519,71 @@ fn draw_light_theme_gop_frame(system_table: *const u8) -> bool {
     true
 }
 
+static mut DISK_PE: [u8; IMAGE_CAP] = [0; IMAGE_CAP];
+
+// Load EFI\\RustNT\\hello_win.exe from the ESP via the UEFI SimpleFileSystem
+// protocol (open-source EDK2/OVMF only; no Microsoft loader or binaries).
+// BootServices: LocateProtocol@0x140. File protocol: OpenVolume@+0x08,
+// Open@+0x08, Read@+0x18, GetSize@+0x38. On any failure the caller falls
+// back to the embedded fixture (proven path in the 5-mode UEFI suite).
+fn load_disk_pe(system_table: *const u8) -> Option<&'static [u8]> {
+    if system_table.is_null() {
+        return None;
+    }
+    let boot_services = unsafe { *((system_table.add(0x60)) as *const *const u8) };
+    if boot_services.is_null() {
+        return None;
+    }
+    type LocateProtocolFn =
+        unsafe extern "efiapi" fn(guid: *const u8, registration: *mut u8, iface: *mut *mut u8) -> usize;
+    let locate_protocol: LocateProtocolFn =
+        unsafe { *((boot_services.add(0x140)) as *const LocateProtocolFn) };
+    // SimpleFileSystem GUID 964e5b22-6459-11d2-8e39-00a0c969723b (UEFI 2.10 13.4)
+    let guid: [u8; 16] = [
+        0x22, 0x5B, 0x4E, 0x96, 0x59, 0x64, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72,
+        0x3B,
+    ];
+    let mut sfs: *mut u8 = core::ptr::null_mut();
+    if unsafe { locate_protocol(guid.as_ptr(), core::ptr::null_mut(), &mut sfs) } != 0 || sfs.is_null() {
+        return None;
+    }
+    type OpenVolumeFn = unsafe extern "efiapi" fn(sfs: *mut u8, root: *mut *mut u8) -> usize;
+    let open_volume: OpenVolumeFn = unsafe { *(sfs.add(0x08) as *const OpenVolumeFn) };
+    let mut root: *mut u8 = core::ptr::null_mut();
+    if unsafe { open_volume(sfs, &mut root) } != 0 || root.is_null() {
+        return None;
+    }
+    let path: [u16; 25] = [
+        'E' as u16, 'F' as u16, 'I' as u16, '\\' as u16, 'R' as u16, 'u' as u16, 's' as u16,
+        't' as u16, 'N' as u16, 'T' as u16, '\\' as u16, 'h' as u16, 'e' as u16, 'l' as u16,
+        'l' as u16, 'o' as u16, '_' as u16, 'w' as u16, 'i' as u16, 'n' as u16, '.' as u16,
+        'e' as u16, 'x' as u16, 'e' as u16, 0,
+    ];
+    type FileOpenFn =
+        unsafe extern "efiapi" fn(file: *mut u8, name: *const u16, mode: usize, size: *mut usize, handle: *mut *mut u8) -> usize;
+    let file_open: FileOpenFn = unsafe { *(root.add(0x08) as *const FileOpenFn) };
+    let mut fsize: usize = 0;
+    let mut file_handle: *mut u8 = core::ptr::null_mut();
+    if unsafe { file_open(root, path.as_ptr(), 1, &mut fsize, &mut file_handle) } != 0 || file_handle.is_null() {
+        return None;
+    }
+    type FileGetSizeFn = unsafe extern "efiapi" fn(file: *mut u8, size: *mut u64) -> usize;
+    let get_size: FileGetSizeFn = unsafe { *(file_handle.add(0x38) as *const FileGetSizeFn) };
+    let mut total: u64 = 0;
+    if unsafe { get_size(file_handle, &mut total) } != 0 || total == 0 || total as usize > IMAGE_CAP {
+        return None;
+    }
+    type FileReadFn = unsafe extern "efiapi" fn(file: *mut u8, size: *mut usize, buf: *mut u8) -> usize;
+    let read_fn: FileReadFn = unsafe { *(file_handle.add(0x18) as *const FileReadFn) };
+    let mut to_read = total as usize;
+    let buf_ptr = unsafe { DISK_PE.as_mut_ptr() };
+    if unsafe { read_fn(file_handle, &mut to_read, buf_ptr) } != 0 {
+        return None;
+    }
+    serial_print("DISK PE LOADED\n");
+    Some(unsafe { &DISK_PE[..to_read] })
+}
+
 #[no_mangle]
 pub extern "efiapi" fn efi_main(_image_handle: *mut c_void, system_table: *mut c_void) -> usize {
     serial_print("UEFI RustNT WinTest start\n");
@@ -536,6 +601,13 @@ pub extern "efiapi" fn efi_main(_image_handle: *mut c_void, system_table: *mut c
         "reloc" => (PE_RELOC, 0x15u8),
         "tls_cb" => (PE_TLS, 0x14u8),
         "iat" => (PE_IAT, 0x16u8),
+        "win_disk" => match load_disk_pe(system_table as *const u8) {
+            Some(disk_pe) => (disk_pe, 0x17u8),
+            None => {
+                serial_print("DISK PE NOT FOUND, FALLBACK EMBEDDED\n");
+                (PE_WIN_CON, 0x17u8)
+            }
+        },
         _ => (PE_WIN_CON, 0x17u8),
     };
     EXIT_BASE.store(exit_base, Ordering::SeqCst);

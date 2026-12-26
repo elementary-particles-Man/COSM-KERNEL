@@ -10,7 +10,7 @@ echo "TUFF-OS-BAREMETAL: Starting hygiene check..."
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-cd "$REPO_ROOT/TUFF-KERNEL"
+cd "$REPO_ROOT/COSM-KERNEL"
 
 # Ensure cargo/rustup is in PATH
 export PATH="/root/.cargo/bin:$PATH"
