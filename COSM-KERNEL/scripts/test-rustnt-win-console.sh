@@ -24,8 +24,8 @@ printf 'NOT-A-VALID-PE' > "${CORRUPT}"
 
 PASS_COUNT=0
 run_case() {
-  local name="$1" payload="$2" expect_sub="$3" forbid_sub="$4" dll="$5"
-  shift 5
+  local name="$1" payload="$2" expect_sub="$3" forbid_sub="$4" dll="$5" gui_mode="$6"
+  shift 6
   local extra=("$@")
   local esp="${TMP_DIR}/esp-${name}"
   local vars="${TMP_DIR}/vars-${name}.fd"
@@ -38,6 +38,24 @@ run_case() {
   if [[ "${dll}" != "NONE" ]]; then
     cp "${dll}" "${esp}/EFI/RustNT/kernel32.dll"
   fi
+  case "${gui_mode}" in
+    ALL)
+      cp "${FIXTURES}/user32.dll" "${esp}/EFI/RustNT/user32.dll"
+      cp "${FIXTURES}/gdi32.dll" "${esp}/EFI/RustNT/gdi32.dll"
+      ;;
+    NO_USER32)
+      cp "${FIXTURES}/gdi32.dll" "${esp}/EFI/RustNT/gdi32.dll"
+      ;;
+    CORRUPT_USER32)
+      cp "${CORRUPT}" "${esp}/EFI/RustNT/user32.dll"
+      cp "${FIXTURES}/gdi32.dll" "${esp}/EFI/RustNT/gdi32.dll"
+      ;;
+    NONE) ;;
+    *)
+      echo "ERROR: unknown gui_mode '${gui_mode}'" >&2
+      exit 1
+      ;;
+  esac
   cp "${OVMF_VARS_SRC}" "${vars}"
   timeout 12 qemu-system-x86_64 \
     -machine q35 -m 512M -vga std \
@@ -71,16 +89,16 @@ run_case() {
 OWN_DLL="${FIXTURES}/kernel32.dll"
 ALT_DLL="${FIXTURES}/kernel32_alt.dll"
 
-# App PE payloads run with our own kernel32.dll loaded from the ESP.
-run_case disk_hello "${FIXTURES}/disk_hello.exe" "HELLO RUSTNT DISK" "HELLO RUSTNT WIN" "${OWN_DLL}" \
-  "COSM-RUSTNT: OWN DLL ATTACHED" "COSM-DLL: kernel32 loaded"
-run_case disk_swap "${FIXTURES}/hello_win.exe" "HELLO RUSTNT WIN" "HELLO RUSTNT DISK" "${OWN_DLL}" \
+# App PE payloads run with our own kernel32.dll (+ user32/gdi32) from the ESP.
+run_case disk_hello "${FIXTURES}/disk_hello.exe" "HELLO RUSTNT DISK" "HELLO RUSTNT WIN" "${OWN_DLL}" ALL \
+  "COSM-RUSTNT: OWN DLL ATTACHED" "COSM-DLL: kernel32 loaded" "COSM-DLL: user32 loaded" "COSM-DLL: gdi32 loaded"
+run_case disk_swap "${FIXTURES}/hello_win.exe" "HELLO RUSTNT WIN" "HELLO RUSTNT DISK" "${OWN_DLL}" ALL \
   "COSM-DLL: kernel32 loaded"
-run_case missing NONE "WIN_CONSOLE_FAIL OpenFile" "WIN_CONSOLE_PASS" "${OWN_DLL}" \
+run_case missing NONE "WIN_CONSOLE_FAIL OpenFile" "WIN_CONSOLE_PASS" "${OWN_DLL}" ALL \
   "COSM-DLL: kernel32 loaded"
-run_case corrupt "${CORRUPT}" "WIN_CONSOLE_FAIL BadPeHeader" "WIN_CONSOLE_PASS" "${OWN_DLL}" \
+run_case corrupt "${CORRUPT}" "WIN_CONSOLE_FAIL BadPeHeader" "WIN_CONSOLE_PASS" "${OWN_DLL}" ALL \
   "COSM-DLL: kernel32 loaded"
-run_case winpe_cui "${FIXTURES}/winpe_cui.exe" "WIN_CONSOLE_PASS ret=42" "WIN_CONSOLE_FAIL" "${OWN_DLL}" \
+run_case winpe_cui "${FIXTURES}/winpe_cui.exe" "WIN_CONSOLE_PASS ret=42" "WIN_CONSOLE_FAIL" "${OWN_DLL}" ALL \
   "COSM-DLL: kernel32 loaded" \
   "WINPE CUI START" \
   "cmdline=winpe_cui.exe --cosm" \
@@ -98,13 +116,53 @@ run_case winpe_cui "${FIXTURES}/winpe_cui.exe" "WIN_CONSOLE_PASS ret=42" "WIN_CO
   "proc.missing=0x0 err=127" \
   "cmdline_match=1" \
   "WINPE CUI OK"
-run_case winpe_unknown "${FIXTURES}/winpe_unknown.exe" "WIN_CONSOLE_FAIL UnresolvedImport" "WIN_CONSOLE_PASS" "${OWN_DLL}" \
+run_case winpe_unknown "${FIXTURES}/winpe_unknown.exe" "WIN_CONSOLE_FAIL UnresolvedImport" "WIN_CONSOLE_PASS" "${OWN_DLL}" ALL \
   "COSM-DLL: kernel32 loaded"
 
 # Own-DLL lifecycle: swap changes banner; missing/corrupt DLL is rejected.
-run_case dll_swap "${FIXTURES}/disk_hello.exe" "HELLO RUSTNT DISK" "COSM-DLL: kernel32 loaded" "${ALT_DLL}" \
+run_case dll_swap "${FIXTURES}/disk_hello.exe" "HELLO RUSTNT DISK" "COSM-DLL: kernel32 loaded" "${ALT_DLL}" ALL \
   "COSM-DLL: kernel32 alt loaded" "COSM-RUSTNT: OWN DLL ATTACHED"
-run_case missing_dll "${FIXTURES}/disk_hello.exe" "WIN_CONSOLE_FAIL DllOpen" "COSM-DLL:" "NONE"
-run_case corrupt_dll "${FIXTURES}/disk_hello.exe" "WIN_CONSOLE_FAIL DllBadPeHeader" "COSM-DLL:" "${CORRUPT}"
+run_case missing_dll "${FIXTURES}/disk_hello.exe" "WIN_CONSOLE_FAIL DllOpen" "COSM-DLL:" "NONE" NONE
+run_case corrupt_dll "${FIXTURES}/disk_hello.exe" "WIN_CONSOLE_FAIL DllBadPeHeader" "COSM-DLL:" "${CORRUPT}" NONE
+
+# Win32 GUI via own user32.dll/gdi32.dll and host Xwin logical-frame adapter.
+run_case winpe_gui "${FIXTURES}/winpe_gui.exe" "WIN_CONSOLE_PASS ret=42" "WIN_CONSOLE_FAIL" "${OWN_DLL}" ALL \
+  "COSM-DLL: user32 loaded" \
+  "COSM-DLL: gdi32 loaded" \
+  "WINPE GUI START" \
+  "hwnd=1" \
+  "show_prev=0" \
+  "visible=1" \
+  "client=64x48 got=1" \
+  "invalidated=1" \
+  "paint_begin=1 hdc=0x1" \
+  "paint_filled=1" \
+  "paint_text=1" \
+  "brush_deleted=1" \
+  "paint_end=1" \
+  "timer=7" \
+  "post=1" \
+  "send=0x1111" \
+  "timer_kill=1" \
+  "visible_before_destroy=1" \
+  "destroyed=1" \
+  "visible_after_destroy=0" \
+  "WINPE GUI OK" \
+  "COSM-XWIN: SURFACE_CREATE id=1 rect=10,20 64x48 class=CosmWindow title=WinPE GUI" \
+  "COSM-XWIN: WINDOW_SHOW hwnd=1 cmd=5 visible=1" \
+  "COSM-XWIN: MSG_POST hwnd=1 msg=0xf wp=0x0 lp=0x0" \
+  "COSM-XWIN: PAINT_BEGIN hwnd=1 hdc=1" \
+  "COSM-XWIN: FRAME_COMMIT commit=1 surface=1 gen=1 size=64x48 pixels=12288 fill=0x00e8eef5 rect=8,8,56,40 checksum=0x" \
+  "COSM-XWIN: DRAW_TEXT x=12 y=20 color=0x00e8eef5 text=COSM XWIN" \
+  "COSM-XWIN: FRAME_PRESENTED commit=1 surface=1 count=1" \
+  "COSM-XWIN: TIMER_SET hwnd=1 id=7 elapse=250" \
+  "COSM-XWIN: MSG_POST hwnd=1 msg=0x401 wp=0x1234 lp=0x5678" \
+  "COSM-XWIN: MSG_SEND hwnd=1 msg=0x402 wp=0xaaaa lp=0xbbbb" \
+  "COSM-XWIN: TIMER_KILL hwnd=1 id=7" \
+  "COSM-XWIN: SURFACE_DESTROY id=1" \
+  "COSM-XWIN: WINDOW_DESTROY hwnd=1" \
+  "COSM-XWIN: SUMMARY surfaces_created=1 frames_presented=1"
+run_case missing_user32 "${FIXTURES}/winpe_gui.exe" "WIN_CONSOLE_FAIL UnresolvedImport" "WIN_CONSOLE_PASS" "${OWN_DLL}" NO_USER32
+run_case corrupt_user32 "${FIXTURES}/winpe_gui.exe" "WIN_CONSOLE_FAIL DllBadPeHeader" "WIN_CONSOLE_PASS" "${OWN_DLL}" CORRUPT_USER32
 
 echo "PASS: ${PASS_COUNT} COSM-KERNEL RustNT Win console cases verified."

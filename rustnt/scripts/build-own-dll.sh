@@ -17,4 +17,12 @@ COMMON=(
 "${CC}" "${COMMON[@]}" -DCOSM_DLL_VARIANT=1 \
   -o "${FIXTURES}/kernel32_alt.dll" "${FIXTURES}/own_kernel32.c"
 
-echo "Built ${FIXTURES}/kernel32.dll and kernel32_alt.dll"
+"${CC}" "${COMMON[@]}" -o "${FIXTURES}/user32.dll" "${FIXTURES}/own_user32.c"
+"${CC}" "${COMMON[@]}" -o "${FIXTURES}/gdi32.dll" "${FIXTURES}/own_gdi32.c"
+
+"${CC}" -Os -fno-stack-protector -fno-builtin -nostdlib -nostartfiles \
+  -Wl,-e,winpe_gui_entry -Wl,--subsystem,console \
+  -o "${FIXTURES}/winpe_gui.exe" "${FIXTURES}/winpe_gui.c" \
+  -lkernel32 -luser32 -lgdi32
+
+echo "Built kernel32.dll, kernel32_alt.dll, user32.dll, gdi32.dll, winpe_gui.exe"

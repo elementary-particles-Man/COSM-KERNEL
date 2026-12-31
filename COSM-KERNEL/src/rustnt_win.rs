@@ -18,13 +18,41 @@ const DLL_ATTACH_REASON: u32 = 1;
 #[repr(C)]
 struct HostServices {
     exit_process: extern "win64" fn(u32) -> !,
+    create_surface: extern "win64" fn(i32, i32, u32, u32, *const u8, u32, *const u8, u32) -> u64,
+    destroy_surface: extern "win64" fn(u64) -> i32,
+    show_window: extern "win64" fn(u64, i32) -> i32,
+    is_visible: extern "win64" fn(u64) -> i32,
+    get_client_rect: extern "win64" fn(u64, *mut i32) -> i32,
+    begin_paint: extern "win64" fn(u64) -> u64,
+    end_paint: extern "win64" fn(u64) -> i32,
+    gdi_fill: extern "win64" fn(u64, i32, i32, i32, i32, u32) -> i32,
+    gdi_text: extern "win64" fn(u64, i32, i32, u32, *const u8, u32) -> i32,
+    post_message: extern "win64" fn(u64, u32, u64, u64) -> i32,
+    send_message: extern "win64" fn(u64, u32, u64, u64) -> u64,
+    set_timer: extern "win64" fn(u64, u64, u32, *const u8) -> u64,
+    kill_timer: extern "win64" fn(u64, u64) -> i32,
 }
 
 static HOST_SERVICES: HostServices = HostServices {
     exit_process: host_exit_process,
+    create_surface: crate::rustnt_xwin::cb_create_surface,
+    destroy_surface: crate::rustnt_xwin::cb_destroy_surface,
+    show_window: crate::rustnt_xwin::cb_show_window,
+    is_visible: crate::rustnt_xwin::cb_is_visible,
+    get_client_rect: crate::rustnt_xwin::cb_get_client_rect,
+    begin_paint: crate::rustnt_xwin::cb_begin_paint,
+    end_paint: crate::rustnt_xwin::cb_end_paint,
+    gdi_fill: crate::rustnt_xwin::cb_gdi_fill,
+    gdi_text: crate::rustnt_xwin::cb_gdi_text,
+    post_message: crate::rustnt_xwin::cb_post_message,
+    send_message: crate::rustnt_xwin::cb_send_message,
+    set_timer: crate::rustnt_xwin::cb_set_timer,
+    kill_timer: crate::rustnt_xwin::cb_kill_timer,
 };
 
 static KERNEL32_DLL_BASE: AtomicU64 = AtomicU64::new(0);
+static USER32_DLL_BASE: AtomicU64 = AtomicU64::new(0);
+static GDI32_DLL_BASE: AtomicU64 = AtomicU64::new(0);
 static mut PE_FILE_BUF: [u8; IMAGE_CAP] = [0; IMAGE_CAP];
 static mut DLL_FILE_BUF: [u8; IMAGE_CAP] = [0; IMAGE_CAP];
 
@@ -130,11 +158,16 @@ fn resolve_none(_dll: &[u8], _func: &[u8]) -> Option<u64> {
     None
 }
 
-fn resolve_kernel32(dll: &[u8], func: &[u8]) -> Option<u64> {
-    if !pe_runtime::ascii_eq_ignore_case(dll, b"kernel32.dll") {
+fn resolve_import(dll: &[u8], func: &[u8]) -> Option<u64> {
+    let base = if pe_runtime::ascii_eq_ignore_case(dll, b"kernel32.dll") {
+        KERNEL32_DLL_BASE.load(Ordering::SeqCst)
+    } else if pe_runtime::ascii_eq_ignore_case(dll, b"user32.dll") {
+        USER32_DLL_BASE.load(Ordering::SeqCst)
+    } else if pe_runtime::ascii_eq_ignore_case(dll, b"gdi32.dll") {
+        GDI32_DLL_BASE.load(Ordering::SeqCst)
+    } else {
         return None;
-    }
-    let base = KERNEL32_DLL_BASE.load(Ordering::SeqCst);
+    };
     if base == 0 {
         return None;
     }
@@ -196,10 +229,18 @@ fn read_disk_file(
     Ok(&buf[..total])
 }
 
-fn load_own_kernel32(bt: &BootServices) -> Result<(), ConsoleError> {
-    let path = uefi::cstr16!("\\EFI\\RustNT\\kernel32.dll");
+fn load_own_dll(
+    bt: &BootServices,
+    path: &uefi::CStr16,
+    base_slot: &AtomicU64,
+    required: bool,
+) -> Result<(), ConsoleError> {
     let dll_buf = unsafe { &mut *core::ptr::addr_of_mut!(DLL_FILE_BUF) };
-    let pe = read_disk_file(bt, path, dll_buf, true)?;
+    let pe = match read_disk_file(bt, path, dll_buf, true) {
+        Ok(pe) => pe,
+        Err(ConsoleError::DllOpen) if !required => return Ok(()),
+        Err(e) => return Err(e),
+    };
     serial_println!("COSM-RUSTNT: OWN DLL FILE size={}", pe.len());
 
     let load_addr = bt
@@ -212,7 +253,7 @@ fn load_own_kernel32(bt: &BootServices) -> Result<(), ConsoleError> {
     let image = unsafe { core::slice::from_raw_parts_mut(load_addr as *mut u8, IMAGE_CAP) };
     let loaded =
         load_pe(pe, image, load_addr, resolve_none).map_err(|e| map_load_error(e, true))?;
-    KERNEL32_DLL_BASE.store(load_addr, Ordering::SeqCst);
+    base_slot.store(load_addr, Ordering::SeqCst);
     serial_println!(
         "COSM-RUSTNT: OWN DLL MAPPED base=0x{:x} size={}",
         load_addr,
@@ -232,13 +273,30 @@ fn load_own_kernel32(bt: &BootServices) -> Result<(), ConsoleError> {
     type DllAttach = unsafe extern "win64" fn(u64, *const HostServices);
     let attach: DllAttach = unsafe { core::mem::transmute(attach_addr) };
     unsafe { attach(load_addr, &HOST_SERVICES) };
-    serial_println!("COSM-RUSTNT: OWN DLL ATTACHED");
+    serial_println!("COSM-RUSTNT: OWN DLL ATTACHED base=0x{:x}", load_addr);
     Ok(())
 }
 
 pub fn run_console(system_table: &SystemTable<Boot>) -> Result<u64, ConsoleError> {
     let bt = system_table.boot_services();
-    load_own_kernel32(bt)?;
+    load_own_dll(
+        bt,
+        uefi::cstr16!("\\EFI\\RustNT\\kernel32.dll"),
+        &KERNEL32_DLL_BASE,
+        true,
+    )?;
+    load_own_dll(
+        bt,
+        uefi::cstr16!("\\EFI\\RustNT\\user32.dll"),
+        &USER32_DLL_BASE,
+        false,
+    )?;
+    load_own_dll(
+        bt,
+        uefi::cstr16!("\\EFI\\RustNT\\gdi32.dll"),
+        &GDI32_DLL_BASE,
+        false,
+    )?;
 
     let path = uefi::cstr16!("\\EFI\\RustNT\\hello_win.exe");
     let app_buf = unsafe { &mut *core::ptr::addr_of_mut!(PE_FILE_BUF) };
@@ -254,7 +312,7 @@ pub fn run_console(system_table: &SystemTable<Boot>) -> Result<u64, ConsoleError
         .map_err(|_| ConsoleError::Allocate)?;
     let image = unsafe { core::slice::from_raw_parts_mut(load_addr as *mut u8, IMAGE_CAP) };
     let loaded =
-        load_pe(pe, image, load_addr, resolve_kernel32).map_err(|e| map_load_error(e, false))?;
+        load_pe(pe, image, load_addr, resolve_import).map_err(|e| map_load_error(e, false))?;
     serial_println!(
         "COSM-RUSTNT: PE MAPPED entry=0x{:x} base=0x{:x} size={}",
         load_addr.wrapping_add(loaded.entry_rva as u64),
@@ -265,6 +323,7 @@ pub fn run_console(system_table: &SystemTable<Boot>) -> Result<u64, ConsoleError
     let entry = load_addr.wrapping_add(loaded.entry_rva as u64);
     serial_println!("COSM-RUSTNT: JUMP PE32+ ENTRY");
     let ret = unsafe { cosm_enter_pe(entry, core::ptr::addr_of_mut!(SAVED_CONTEXT)) };
+    crate::rustnt_xwin::print_summary();
     if ret == EXPECTED_EXIT_CODE {
         serial_println!("COSM-RUSTNT: WIN_CONSOLE_PASS ret={}", ret);
     } else {

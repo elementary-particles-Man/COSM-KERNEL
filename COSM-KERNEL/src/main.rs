@@ -17,6 +17,8 @@ mod kernel_runtime;
 mod kernel_security;
 #[cfg(feature = "rustnt-win-console")]
 mod rustnt_win;
+#[cfg(feature = "rustnt-win-console")]
+mod rustnt_xwin;
 #[cfg(feature = "legacy-poc")]
 mod pci;
 mod task;

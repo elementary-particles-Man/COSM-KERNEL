@@ -29,21 +29,25 @@ OVMF (open-source EDK2)  ->  BOOTX64.EFI (rustnt/uefi_runner, Rust, no_std)
   through UEFI SimpleFileSystem, runs them via `pe-runtime`, captures
   `ExitProcess` back into the kernel context, and continues into the canonical
   kernel runtime. Verified by `COSM-KERNEL/scripts/test-rustnt-win-console.sh`
-  (9 cases: disk output, swap, missing, corrupt, WinPE CUI probe, unresolved
-  import, DLL swap, missing DLL, corrupt DLL).
-- Own clean-room DLL: `rustnt/crates/loader/tests/fixtures/own_kernel32.c`
-  builds `kernel32.dll` (and `kernel32_alt.dll` banner variant) via
-  `rustnt/scripts/build-own-dll.sh`. It is a freestanding PE32+ DLL with no
+  (12 cases: disk output, swap, missing, corrupt, WinPE CUI probe, unresolved
+  import, DLL swap, missing DLL, corrupt DLL, WinPE GUI probe, missing user32,
+  corrupt user32).
+- Own clean-room DLLs: `rustnt/crates/loader/tests/fixtures/own_kernel32.c`,
+  `own_user32.c`, and `own_gdi32.c` build `kernel32.dll` (plus the
+  `kernel32_alt.dll` banner variant), `user32.dll`, and `gdi32.dll` via
+  `rustnt/scripts/build-own-dll.sh`. They are freestanding PE32+ DLLs with no
   imports: serial console via COM1 port I/O, deterministic tick, bump heap,
   page-pool virtual memory, module/export lookup, and an `ExitProcess` hook
-  passed through its `CosmDllAttach` export. COSM-KERNEL resolves application
-  imports strictly from the loaded DLL's PE export table (`pe-runtime::find_export`);
-  there is no built-in kernel32 fallback in the COSM-KERNEL stage. Missing or
-  corrupt DLL fails (`DllOpen` / `DllBadPeHeader`), and swapping the DLL changes
-  the emitted banner.
+  passed through `CosmDllAttach` (`kernel32`), while `user32`/`gdi32` route
+  window lifecycle, messages, timers, paint boundaries, brushes, FillRect,
+  and TextOut through the same `HostServices` table. COSM-KERNEL resolves
+  application imports strictly from the loaded DLL export tables
+  (`pe-runtime::find_export`); there is no built-in API fallback in the
+  COSM-KERNEL stage. Missing or corrupt required DLLs fail (`DllOpen` /
+  `DllBadPeHeader`), and swapping the DLL changes the emitted banner.
 - WinPE CUI surface (clean-room kernel32 stubs in `COSM-KERNEL/src/rustnt_win.rs`):
-  `GetStdHandle`, `GetFileType`, `WriteFile`, `WriteConsoleA`, `ReadFile`-class
-  console detection, `GetCommandLineA`, `GetEnvironmentVariableA`
+  `GetStdHandle`, `GetFileType`, `WriteFile`, `WriteConsoleA`,
+  `GetCommandLineA`, `GetEnvironmentVariableA`
   (`COSM=sovereign`, `RUSTNT=winpe`), `GetLastError`/`SetLastError`,
   `GetCurrentProcessId`, `GetCurrentThreadId`, `GetTickCount`, `Sleep`,
   `GetProcessHeap`/`HeapAlloc`/`HeapFree` (bump heap), `VirtualAlloc`/
@@ -64,6 +68,16 @@ OVMF (open-source EDK2)  ->  BOOTX64.EFI (rustnt/uefi_runner, Rust, no_std)
   writes directly to a framebuffer. The UEFI `gop_gui` mode is a
   light-theme frame rendered on the GOP framebuffer for boot-time
   verification only.
+- COSM-KERNEL Xwin GUI stage (`COSM-KERNEL/src/rustnt_xwin.rs`, feature
+  `rustnt-win-console`): a no-heap, fixed-table `XwinAdapter` host. Our
+  `user32.dll`/`gdi32.dll` call `HostServices` callbacks for surface
+  create/destroy, show/visibility, client rect, BeginPaint/EndPaint, GDI
+  fill/text, PostMessage/SendMessage, and SetTimer/KillTimer. EndPaint builds
+  an XRGB8888 pixel payload in a static buffer, checks dimensions, increments
+  the surface generation (stale generations rejected), computes a checksum,
+  and emits `FRAME_COMMIT` / `FRAME_PRESENTED` markers. No framebuffer is
+  written. Fixture `winpe_gui.c` builds `winpe_gui.exe` (13,197 bytes,
+  imports only KERNEL32/USER32/GDI32, exits 42).
 - Default theme (optional): `B00merang-Project/Windows-10` light theme
   (see `docs/XWIN_RECOMMENDED_THEME.md`).
 
