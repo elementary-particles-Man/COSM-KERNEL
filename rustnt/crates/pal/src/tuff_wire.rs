@@ -844,3 +844,349 @@ mod tests {
         assert_eq!(decode_request_frame(&bad_flags[..n]), Err(STATUS_INVALID_PARAMETER));
     }
 }
+
+
+// ============================================================================
+// Live `CosmTransport` backed by fixed LE `TUFF-Call` wire frames
+// ============================================================================
+
+pub trait TuffCallBackend {
+    fn call(&mut self, req: &[u8], reply_out: &mut [u8]) -> Result<usize, NtStatus>;
+
+    /// Read-only query path (`ObjectCheck`, `IoQuery`); defaults fail-closed.
+    fn query(&self, _req: &[u8], _reply_out: &mut [u8]) -> Result<usize, NtStatus> {
+        Err(rustnt_abi::STATUS_NOT_IMPLEMENTED)
+    }
+
+    fn authority_epoch(&self) -> u64;
+}
+
+pub struct TuffCallTransport<B: TuffCallBackend> {
+    pub backend: B,
+    pub boot_epoch: u64,
+    pub domain_epoch: u64,
+    query_seq: core::sync::atomic::AtomicU64,
+}
+
+impl<B: TuffCallBackend> TuffCallTransport<B> {
+    pub fn new(backend: B, boot_epoch: u64, domain_epoch: u64) -> Self {
+        Self {
+            backend,
+            boot_epoch,
+            domain_epoch,
+            query_seq: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn next_query_seq(&self) -> u64 {
+        self.query_seq
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+
+    fn parse_reply_pair(reply: &[u8]) -> Result<crate::cosm_adapter::CosmCallReply, NtStatus> {
+        let hdr = decode_reply_header(reply)?;
+        let payload = &reply[TUFF_CALL_REPLY_HEADER_LEN..];
+        let (val0, val1) = match payload.len() {
+            0 => (0, 0),
+            8 => (get_u64(payload, 0)?, 0),
+            16 => (get_u64(payload, 0)?, get_u64(payload, 8)?),
+            24 => (get_u64(payload, 8)?, get_u64(payload, 16)?),
+            _ => return Err(STATUS_INVALID_PARAMETER),
+        };
+        Ok(crate::cosm_adapter::CosmCallReply {
+            status: hdr.status,
+            val0,
+            val1,
+        })
+    }
+}
+
+impl<B: TuffCallBackend> crate::cosm_adapter::CosmTransport for TuffCallTransport<B> {
+    fn invoke(
+        &mut self,
+        frame: CosmCallFrame,
+    ) -> Result<crate::cosm_adapter::CosmCallReply, NtStatus> {
+        let mut req_buf = [0u8; 256];
+        let mut reply_buf = [0u8; 256];
+        let req_len = encode_request_frame(&frame, &mut req_buf)?;
+        let reply_len = self.backend.call(&req_buf[..req_len], &mut reply_buf)?;
+        let reply = reply_buf
+            .get(..reply_len)
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        Self::parse_reply_pair(reply)
+    }
+
+    fn authority_epoch(&self) -> u64 {
+        self.backend.authority_epoch()
+    }
+
+    fn object_check(
+        &self,
+        namespace_hash: u64,
+        subject: SubjectRef,
+        mode: ObjectOpenMode,
+    ) -> ObjectCheckResult {
+        let mut req_buf = [0u8; TUFF_CALL_HEADER_LEN + 40];
+        let mut reply_buf = [0u8; TUFF_CALL_REPLY_HEADER_LEN + 8];
+        let p = &mut req_buf[TUFF_CALL_HEADER_LEN..];
+        if put_u64(p, 0, namespace_hash).is_err()
+            || put_subject_ref(p, 8, subject).is_err()
+            || put_u32(p, 32, encode_open_mode(mode)).is_err()
+            || put_u32(p, 36, 0).is_err()
+        {
+            return ObjectCheckResult::Denied;
+        }
+        let hdr = TuffCallHeader {
+            magic: TUFF_CALL_MAGIC_LE,
+            version: TUFF_CALL_VERSION,
+            opcode: OP_OBJECT_CHECK,
+            flags: 0,
+            payload_len: 40,
+            boot_epoch: self.boot_epoch,
+            domain_epoch: self.domain_epoch,
+            seq: self.next_query_seq(),
+        };
+        if encode_header(hdr, &mut req_buf).is_err() {
+            return ObjectCheckResult::Denied;
+        }
+        let n = match self.backend.query(&req_buf, &mut reply_buf) {
+            Ok(n) => n,
+            Err(_) => return ObjectCheckResult::Denied,
+        };
+        let reply = match reply_buf.get(..n) {
+            Some(r) => r,
+            None => return ObjectCheckResult::Denied,
+        };
+        let rhdr = match decode_reply_header(reply) {
+            Ok(h) if rustnt_abi::nt_success(h.status) && h.payload_len == 8 => h,
+            _ => return ObjectCheckResult::Denied,
+        };
+        let _ = rhdr;
+        let payload = &reply[TUFF_CALL_REPLY_HEADER_LEN..];
+        match get_u32(payload, 0).and_then(decode_check_result) {
+            Ok(res) => res,
+            Err(_) => ObjectCheckResult::Denied,
+        }
+    }
+
+    fn io_query(&self, key: RequestKey) -> Option<Completion> {
+        let mut req_buf = [0u8; TUFF_CALL_HEADER_LEN + 24];
+        let mut reply_buf = [0u8; TUFF_CALL_REPLY_HEADER_LEN + IO_QUERY_REPLY_LEN];
+        let p = &mut req_buf[TUFF_CALL_HEADER_LEN..];
+        if put_request_key(p, 0, key).is_err() {
+            return None;
+        }
+        let hdr = TuffCallHeader {
+            magic: TUFF_CALL_MAGIC_LE,
+            version: TUFF_CALL_VERSION,
+            opcode: OP_IO_QUERY,
+            flags: 0,
+            payload_len: 24,
+            boot_epoch: self.boot_epoch,
+            domain_epoch: self.domain_epoch,
+            seq: self.next_query_seq(),
+        };
+        if encode_header(hdr, &mut req_buf).is_err() {
+            return None;
+        }
+        let n = self.backend.query(&req_buf, &mut reply_buf).ok()?;
+        let reply = reply_buf.get(..n)?;
+        let rhdr = decode_reply_header(reply).ok()?;
+        if !rustnt_abi::nt_success(rhdr.status) {
+            return None;
+        }
+        let payload = &reply[TUFF_CALL_REPLY_HEADER_LEN..];
+        decode_io_query_reply(payload).ok().flatten()
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use crate::cosm_adapter::CosmPalAdapter;
+    use crate::Pal;
+    use rustnt_abi::STATUS_SUCCESS;
+
+    struct LoopbackBackend {
+        last_op: Option<u16>,
+        epoch: u64,
+        corrupt_reply: bool,
+        stored_comp: Option<Completion>,
+    }
+
+    impl TuffCallBackend for LoopbackBackend {
+        fn call(&mut self, req: &[u8], reply_out: &mut [u8]) -> Result<usize, NtStatus> {
+            let decoded = decode_request_frame(req)?;
+            self.last_op = Some(match decoded.op {
+                CosmOp::DomainCreate => OP_DOMAIN_CREATE,
+                CosmOp::VmMap => OP_VM_MAP,
+                CosmOp::ObjectOpen => OP_OBJECT_OPEN,
+                CosmOp::IoSubmit => OP_IO_SUBMIT,
+                _ => 0,
+            });
+            let mut payload = [0u8; 24];
+            let plen = match decoded.payload {
+                CosmCallPayload::DomainCreate { .. } => {
+                    put_u64(&mut payload, 0, 10)?;
+                    put_u64(&mut payload, 8, 20)?;
+                    16
+                }
+                CosmCallPayload::ObjectOpen { .. } => {
+                    put_u32(&mut payload, 0, encode_check_result(ObjectCheckResult::Allowed))?;
+                    put_u32(&mut payload, 4, 0)?;
+                    put_u64(&mut payload, 8, 30)?;
+                    put_u64(&mut payload, 16, 40)?;
+                    24
+                }
+                CosmCallPayload::IoSubmit { key, len, .. } => {
+                    self.stored_comp = Some(Completion {
+                        key,
+                        status: STATUS_SUCCESS,
+                        information: len,
+                    });
+                    0
+                }
+                _ => 0,
+            };
+            let n = encode_reply_frame(STATUS_SUCCESS, &payload[..plen], reply_out)?;
+            if self.corrupt_reply {
+                reply_out[0] ^= 0xFF;
+            }
+            Ok(n)
+        }
+
+        fn query(&self, req: &[u8], reply_out: &mut [u8]) -> Result<usize, NtStatus> {
+            let hdr = decode_header(req)?;
+            match hdr.opcode {
+                OP_OBJECT_CHECK => {
+                    let mut p = [0u8; 8];
+                    put_u32(&mut p, 0, encode_check_result(ObjectCheckResult::Allowed))?;
+                    let n = encode_reply_frame(STATUS_SUCCESS, &p, reply_out)?;
+                    if self.corrupt_reply {
+                        reply_out[0] ^= 0xFF;
+                    }
+                    Ok(n)
+                }
+                OP_IO_QUERY => {
+                    let key = get_request_key(&req[TUFF_CALL_HEADER_LEN..], 0)?;
+                    let matched = self.stored_comp.filter(|c| c.key == key);
+                    let mut p = [0u8; IO_QUERY_REPLY_LEN];
+                    encode_io_query_reply(matched, &mut p)?;
+                    let n = encode_reply_frame(STATUS_SUCCESS, &p, reply_out)?;
+                    if self.corrupt_reply {
+                        reply_out[0] ^= 0xFF;
+                    }
+                    Ok(n)
+                }
+                _ => Err(STATUS_INVALID_PARAMETER),
+            }
+        }
+
+        fn authority_epoch(&self) -> u64 {
+            self.epoch
+        }
+    }
+
+    #[test]
+    fn tuff_call_transport_roundtrips_full_pal_surface() {
+        let backend = LoopbackBackend {
+            last_op: None,
+            epoch: 77,
+            corrupt_reply: false,
+            stored_comp: None,
+        };
+        let mut adapter = CosmPalAdapter::new(TuffCallTransport::new(backend, 1, 2), 1, 2);
+
+        let domain = adapter.domain_create(32).unwrap();
+        assert_eq!(
+            domain,
+            ResourceRef {
+                slot: 10,
+                generation: 20
+            }
+        );
+        let range = UserRange {
+            addr: 0x0000_0800_0000_0000,
+            len: 0x4000,
+        };
+        adapter
+            .vm_map(domain, range, VmProtection::ExecuteRead)
+            .unwrap();
+        let subject = SubjectRef {
+            task: ResourceRef {
+                slot: 1,
+                generation: 2,
+            },
+            exec_epoch: 55,
+        };
+        let obj = adapter
+            .object_open(999, subject, ObjectOpenMode::ReadWrite)
+            .unwrap();
+        assert_eq!(
+            obj,
+            ResourceRef {
+                slot: 30,
+                generation: 40
+            }
+        );
+        assert_eq!(
+            adapter.object_check(999, subject, ObjectOpenMode::Read),
+            ObjectCheckResult::Allowed
+        );
+        let key = RequestKey {
+            boot_epoch: 1,
+            domain_epoch: 2,
+            seq: 9,
+        };
+        adapter.io_submit(key, obj, 0, 512, true).unwrap();
+        assert_eq!(
+            adapter.io_query(key),
+            Some(Completion {
+                key,
+                status: STATUS_SUCCESS,
+                information: 512
+            })
+        );
+        assert_eq!(
+            adapter.io_query(RequestKey {
+                boot_epoch: 1,
+                domain_epoch: 2,
+                seq: 10
+            }),
+            None
+        );
+        assert_eq!(adapter.current_authority_epoch(), 77);
+    }
+
+    #[test]
+    fn tuff_call_transport_fails_closed_on_corrupt_reply() {
+        let backend = LoopbackBackend {
+            last_op: None,
+            epoch: 77,
+            corrupt_reply: true,
+            stored_comp: None,
+        };
+        let mut adapter = CosmPalAdapter::new(TuffCallTransport::new(backend, 1, 2), 1, 2);
+        assert_eq!(adapter.domain_create(16), Err(STATUS_INVALID_PARAMETER));
+        let subject = SubjectRef {
+            task: ResourceRef {
+                slot: 1,
+                generation: 1,
+            },
+            exec_epoch: 1,
+        };
+        assert_eq!(
+            adapter.object_check(1, subject, ObjectOpenMode::Read),
+            ObjectCheckResult::Denied
+        );
+        assert_eq!(
+            adapter.io_query(RequestKey {
+                boot_epoch: 1,
+                domain_epoch: 2,
+                seq: 1,
+            }),
+            None
+        );
+    }
+}
