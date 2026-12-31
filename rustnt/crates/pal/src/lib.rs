@@ -2,6 +2,7 @@
 extern crate alloc;
 
 pub mod cosm_adapter;
+pub mod tuff_wire;
 pub use cosm_adapter::*;
 
 use alloc::collections::btree_map::BTreeMap;
