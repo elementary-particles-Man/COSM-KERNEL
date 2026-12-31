@@ -24,8 +24,8 @@ printf 'NOT-A-VALID-PE' > "${CORRUPT}"
 
 PASS_COUNT=0
 run_case() {
-  local name="$1" payload="$2" expect_sub="$3" forbid_sub="$4"
-  shift 4
+  local name="$1" payload="$2" expect_sub="$3" forbid_sub="$4" dll="$5"
+  shift 5
   local extra=("$@")
   local esp="${TMP_DIR}/esp-${name}"
   local vars="${TMP_DIR}/vars-${name}.fd"
@@ -34,6 +34,9 @@ run_case() {
   cp "${EFI_BIN}" "${esp}/EFI/BOOT/BOOTX64.EFI"
   if [[ "${payload}" != "NONE" ]]; then
     cp "${payload}" "${esp}/EFI/RustNT/hello_win.exe"
+  fi
+  if [[ "${dll}" != "NONE" ]]; then
+    cp "${dll}" "${esp}/EFI/RustNT/kernel32.dll"
   fi
   cp "${OVMF_VARS_SRC}" "${vars}"
   timeout 12 qemu-system-x86_64 \
@@ -65,12 +68,20 @@ run_case() {
   PASS_COUNT=$((PASS_COUNT + 1))
 }
 
-# Real disk PE payload prints the disk-specific message and returns 42.
-run_case disk_hello "${FIXTURES}/disk_hello.exe" "HELLO RUSTNT DISK" "HELLO RUSTNT WIN"
-run_case disk_swap "${FIXTURES}/hello_win.exe" "HELLO RUSTNT WIN" "HELLO RUSTNT DISK"
-run_case missing NONE "WIN_CONSOLE_FAIL OpenFile" "WIN_CONSOLE_PASS"
-run_case corrupt "${CORRUPT}" "WIN_CONSOLE_FAIL BadPeHeader" "WIN_CONSOLE_PASS"
-run_case winpe_cui "${FIXTURES}/winpe_cui.exe" "WIN_CONSOLE_PASS ret=42" "WIN_CONSOLE_FAIL" \
+OWN_DLL="${FIXTURES}/kernel32.dll"
+ALT_DLL="${FIXTURES}/kernel32_alt.dll"
+
+# App PE payloads run with our own kernel32.dll loaded from the ESP.
+run_case disk_hello "${FIXTURES}/disk_hello.exe" "HELLO RUSTNT DISK" "HELLO RUSTNT WIN" "${OWN_DLL}" \
+  "COSM-RUSTNT: OWN DLL ATTACHED" "COSM-DLL: kernel32 loaded"
+run_case disk_swap "${FIXTURES}/hello_win.exe" "HELLO RUSTNT WIN" "HELLO RUSTNT DISK" "${OWN_DLL}" \
+  "COSM-DLL: kernel32 loaded"
+run_case missing NONE "WIN_CONSOLE_FAIL OpenFile" "WIN_CONSOLE_PASS" "${OWN_DLL}" \
+  "COSM-DLL: kernel32 loaded"
+run_case corrupt "${CORRUPT}" "WIN_CONSOLE_FAIL BadPeHeader" "WIN_CONSOLE_PASS" "${OWN_DLL}" \
+  "COSM-DLL: kernel32 loaded"
+run_case winpe_cui "${FIXTURES}/winpe_cui.exe" "WIN_CONSOLE_PASS ret=42" "WIN_CONSOLE_FAIL" "${OWN_DLL}" \
+  "COSM-DLL: kernel32 loaded" \
   "WINPE CUI START" \
   "cmdline=winpe_cui.exe --cosm" \
   "env.COSM=sovereign" \
@@ -81,12 +92,19 @@ run_case winpe_cui "${FIXTURES}/winpe_cui.exe" "WIN_CONSOLE_PASS ret=42" "WIN_CO
   "tick_delta=250" \
   "heap_sum=94 free=1" \
   "vm_sum=255 free=1" \
-  "kernel32=0x7ffe00000000" \
+  "kernel32=0x" \
   "proc.WriteFile=0x" \
   "nonnull=1" \
   "proc.missing=0x0 err=127" \
   "cmdline_match=1" \
   "WINPE CUI OK"
-run_case winpe_unknown "${FIXTURES}/winpe_unknown.exe" "WIN_CONSOLE_FAIL UnresolvedImport" "WIN_CONSOLE_PASS"
+run_case winpe_unknown "${FIXTURES}/winpe_unknown.exe" "WIN_CONSOLE_FAIL UnresolvedImport" "WIN_CONSOLE_PASS" "${OWN_DLL}" \
+  "COSM-DLL: kernel32 loaded"
+
+# Own-DLL lifecycle: swap changes banner; missing/corrupt DLL is rejected.
+run_case dll_swap "${FIXTURES}/disk_hello.exe" "HELLO RUSTNT DISK" "COSM-DLL: kernel32 loaded" "${ALT_DLL}" \
+  "COSM-DLL: kernel32 alt loaded" "COSM-RUSTNT: OWN DLL ATTACHED"
+run_case missing_dll "${FIXTURES}/disk_hello.exe" "WIN_CONSOLE_FAIL DllOpen" "COSM-DLL:" "NONE"
+run_case corrupt_dll "${FIXTURES}/disk_hello.exe" "WIN_CONSOLE_FAIL DllBadPeHeader" "COSM-DLL:" "${CORRUPT}"
 
 echo "PASS: ${PASS_COUNT} COSM-KERNEL RustNT Win console cases verified."

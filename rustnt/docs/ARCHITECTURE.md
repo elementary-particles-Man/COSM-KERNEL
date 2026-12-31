@@ -25,11 +25,22 @@ OVMF (open-source EDK2)  ->  BOOTX64.EFI (rustnt/uefi_runner, Rust, no_std)
   runtime used by both `uefi_runner` and COSM-KERNEL (mapping, relocations,
   IAT binding, TLS callbacks).
 - COSM-KERNEL integration: with feature `rustnt-win-console`, the kernel body
-  loads `\EFI\RustNT\hello_win.exe` through UEFI SimpleFileSystem, runs it
-  via `pe-runtime`, captures `ExitProcess` back into the kernel context, and
-  continues into the canonical kernel runtime. Verified by
-  `COSM-KERNEL/scripts/test-rustnt-win-console.sh` (6 cases: disk output,
-  swap, missing, corrupt, WinPE CUI probe, unresolved import).
+  loads our own `\EFI\RustNT\kernel32.dll` and `\EFI\RustNT\hello_win.exe`
+  through UEFI SimpleFileSystem, runs them via `pe-runtime`, captures
+  `ExitProcess` back into the kernel context, and continues into the canonical
+  kernel runtime. Verified by `COSM-KERNEL/scripts/test-rustnt-win-console.sh`
+  (9 cases: disk output, swap, missing, corrupt, WinPE CUI probe, unresolved
+  import, DLL swap, missing DLL, corrupt DLL).
+- Own clean-room DLL: `rustnt/crates/loader/tests/fixtures/own_kernel32.c`
+  builds `kernel32.dll` (and `kernel32_alt.dll` banner variant) via
+  `rustnt/scripts/build-own-dll.sh`. It is a freestanding PE32+ DLL with no
+  imports: serial console via COM1 port I/O, deterministic tick, bump heap,
+  page-pool virtual memory, module/export lookup, and an `ExitProcess` hook
+  passed through its `CosmDllAttach` export. COSM-KERNEL resolves application
+  imports strictly from the loaded DLL's PE export table (`pe-runtime::find_export`);
+  there is no built-in kernel32 fallback in the COSM-KERNEL stage. Missing or
+  corrupt DLL fails (`DllOpen` / `DllBadPeHeader`), and swapping the DLL changes
+  the emitted banner.
 - WinPE CUI surface (clean-room kernel32 stubs in `COSM-KERNEL/src/rustnt_win.rs`):
   `GetStdHandle`, `GetFileType`, `WriteFile`, `WriteConsoleA`, `ReadFile`-class
   console detection, `GetCommandLineA`, `GetEnvironmentVariableA`

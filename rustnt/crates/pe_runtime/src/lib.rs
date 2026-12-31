@@ -8,7 +8,7 @@
 //! dispatches TLS callbacks. No Microsoft loader, OS DLL, or external runtime
 //! is involved.
 
-pub const IMAGE_CAP: usize = 0x10000;
+pub const IMAGE_CAP: usize = 0x20000;
 pub const IMAGE_PAGES: usize = IMAGE_CAP / 0x1000;
 
 pub type SymbolResolver = fn(dll: &[u8], func: &[u8]) -> Option<u64>;
@@ -288,6 +288,63 @@ fn dispatch_tls_callbacks(image: &[u8], opt_bytes: &[u8], load_addr: u64) {
         let cb: TlsCb = unsafe { core::mem::transmute(cb_addr) };
         unsafe { cb(load_addr, 1, 0) };
     }
+}
+
+/// Resolve an export name from a PE32+ image mapped at `load_addr`.
+///
+/// The image must already be mapped/relocated (export RVAs are relative to
+/// `load_addr`). Forwarder strings are rejected rather than followed.
+pub fn find_export(image: &[u8], load_addr: u64, name: &[u8]) -> Option<u64> {
+    let nt_off = read_u32(image, 0x3C)? as usize;
+    if nt_off.checked_add(4)? > image.len() || &image[nt_off..nt_off + 4] != b"PE\0\0" {
+        return None;
+    }
+    let fh = nt_off.checked_add(4)?;
+    let opt_size = read_u16(image, fh.checked_add(16)?)? as usize;
+    let opt = fh.checked_add(20)?;
+    if opt.checked_add(opt_size)? > image.len() {
+        return None;
+    }
+    if read_u16(image, opt)? != 0x20B {
+        return None;
+    }
+    let num_dirs = read_u32(image, opt.checked_add(108)?)?;
+    if num_dirs < 1 {
+        return None;
+    }
+    let exp_rva = read_u32(image, opt.checked_add(112)?)? as usize;
+    let exp_size = read_u32(image, opt.checked_add(116)?)? as usize;
+    if exp_rva == 0 || exp_size == 0 {
+        return None;
+    }
+    let exp_end = exp_rva.checked_add(exp_size)?;
+    if exp_end > image.len() || exp_rva.checked_add(40)? > image.len() {
+        return None;
+    }
+    let num_funcs = read_u32(image, exp_rva.checked_add(20)?)? as usize;
+    let num_names = read_u32(image, exp_rva.checked_add(24)?)? as usize;
+    let addr_funcs = read_u32(image, exp_rva.checked_add(28)?)? as usize;
+    let addr_names = read_u32(image, exp_rva.checked_add(32)?)? as usize;
+    let addr_ords = read_u32(image, exp_rva.checked_add(36)?)? as usize;
+    for i in 0..num_names.min(4096) {
+        let name_rva = read_u32(image, addr_names.checked_add(i.checked_mul(4)?)?)? as usize;
+        let exp_name = read_ascii(image, name_rva)?;
+        if exp_name == name {
+            let ord = read_u16(image, addr_ords.checked_add(i.checked_mul(2)?)?)? as usize;
+            if ord >= num_funcs {
+                return None;
+            }
+            let func_rva = read_u32(image, addr_funcs.checked_add(ord.checked_mul(4)?)?)? as usize;
+            if func_rva == 0 {
+                return None;
+            }
+            if func_rva >= exp_rva && func_rva < exp_end {
+                return None;
+            }
+            return Some(load_addr.wrapping_add(func_rva as u64));
+        }
+    }
+    None
 }
 
 /// Map and relocate a PE32+ image into `image` at `load_addr`, bind imports
