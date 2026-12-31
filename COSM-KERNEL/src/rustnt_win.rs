@@ -55,6 +55,12 @@ static USER32_DLL_BASE: AtomicU64 = AtomicU64::new(0);
 static GDI32_DLL_BASE: AtomicU64 = AtomicU64::new(0);
 static mut PE_FILE_BUF: [u8; IMAGE_CAP] = [0; IMAGE_CAP];
 static mut DLL_FILE_BUF: [u8; IMAGE_CAP] = [0; IMAGE_CAP];
+const MANIFEST_CAP: usize = 4096;
+const SIG_CAP: usize = 256;
+const KEY_CAP: usize = 128;
+static mut MANIFEST_BUF: [u8; MANIFEST_CAP] = [0; MANIFEST_CAP];
+static mut SIG_BUF: [u8; SIG_CAP] = [0; SIG_CAP];
+static mut KEY_BUF: [u8; KEY_CAP] = [0; KEY_CAP];
 
 #[repr(C)]
 struct SavedContext {
@@ -122,6 +128,29 @@ pub enum ConsoleError {
     DllImageTooLarge,
     DllUnresolvedImport,
     DllAttachMissing,
+    PkgFileMissing,
+    PkgManifestInvalid,
+    PkgManifestSchema,
+    PkgKeyInvalid,
+    PkgKeyMismatch,
+    PkgSigInvalid,
+    PkgBadSignature,
+    PkgSizeMismatch,
+    PkgHashMismatch,
+}
+
+fn map_pkg_error(e: crate::rustnt_pkg::PkgError) -> ConsoleError {
+    use crate::rustnt_pkg::PkgError;
+    match e {
+        PkgError::ManifestInvalid => ConsoleError::PkgManifestInvalid,
+        PkgError::ManifestSchema => ConsoleError::PkgManifestSchema,
+        PkgError::KeyInvalid => ConsoleError::PkgKeyInvalid,
+        PkgError::KeyMismatch => ConsoleError::PkgKeyMismatch,
+        PkgError::SigInvalid => ConsoleError::PkgSigInvalid,
+        PkgError::BadSignature => ConsoleError::PkgBadSignature,
+        PkgError::SizeMismatch => ConsoleError::PkgSizeMismatch,
+        PkgError::HashMismatch => ConsoleError::PkgHashMismatch,
+    }
 }
 
 fn map_load_error(e: LoadError, dll: bool) -> ConsoleError {
@@ -302,6 +331,47 @@ pub fn run_console(system_table: &SystemTable<Boot>) -> Result<u64, ConsoleError
     let app_buf = unsafe { &mut *core::ptr::addr_of_mut!(PE_FILE_BUF) };
     let pe = read_disk_file(bt, path, app_buf, false)?;
     serial_println!("COSM-RUSTNT: DISK PE LOADED size={}", pe.len());
+
+    let manifest_opt = match read_disk_file(
+        bt,
+        uefi::cstr16!("\\EFI\\RustNT\\manifest.json"),
+        unsafe { &mut *core::ptr::addr_of_mut!(MANIFEST_BUF) },
+        false,
+    ) {
+        Ok(b) => Some(b),
+        Err(ConsoleError::OpenFile) => None,
+        Err(e) => return Err(e),
+    };
+    let sig_opt = match read_disk_file(
+        bt,
+        uefi::cstr16!("\\EFI\\RustNT\\signature.ed25519"),
+        unsafe { &mut *core::ptr::addr_of_mut!(SIG_BUF) },
+        false,
+    ) {
+        Ok(b) => Some(b),
+        Err(ConsoleError::OpenFile) => None,
+        Err(e) => return Err(e),
+    };
+    let key_opt = match read_disk_file(
+        bt,
+        uefi::cstr16!("\\EFI\\RustNT\\verify.key"),
+        unsafe { &mut *core::ptr::addr_of_mut!(KEY_BUF) },
+        false,
+    ) {
+        Ok(b) => Some(b),
+        Err(ConsoleError::OpenFile) => None,
+        Err(e) => return Err(e),
+    };
+
+    match (manifest_opt, sig_opt, key_opt) {
+        (None, None, None) => {}
+        (Some(manifest), Some(sig), Some(key)) => {
+            crate::rustnt_pkg::verify_signed_package(pe, manifest, sig, key)
+                .map_err(map_pkg_error)?;
+            serial_println!("COSM-RUSTNT: PKG VERIFIED");
+        }
+        _ => return Err(ConsoleError::PkgFileMissing),
+    }
 
     let load_addr = bt
         .allocate_pages(

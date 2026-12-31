@@ -15,6 +15,7 @@ linked_list_allocator = "0.10"
 crossbeam-queue = { version = "0.3", default-features = false, features = ["alloc"] }
 lz4_flex = { version = "0.11", default-features = false }
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+ed25519-dalek = { version = "=2.2.0", default-features = false, optional = true }
 
 [profile.dev]
 panic = "abort"
@@ -29,7 +30,7 @@ debug = false
 
 [features]
 default = []
-rustnt-win-console = []
+rustnt-win-console = ["dep:ed25519-dalek"]
 legacy-poc = []
 exception-probe = []
 storage-qemu-probe = []

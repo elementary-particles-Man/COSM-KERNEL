@@ -165,4 +165,82 @@ run_case winpe_gui "${FIXTURES}/winpe_gui.exe" "WIN_CONSOLE_PASS ret=42" "WIN_CO
 run_case missing_user32 "${FIXTURES}/winpe_gui.exe" "WIN_CONSOLE_FAIL UnresolvedImport" "WIN_CONSOLE_PASS" "${OWN_DLL}" NO_USER32
 run_case corrupt_user32 "${FIXTURES}/winpe_gui.exe" "WIN_CONSOLE_FAIL DllBadPeHeader" "WIN_CONSOLE_PASS" "${OWN_DLL}" CORRUPT_USER32
 
+# Signed cosm-app/1 package verification inside COSM-KERNEL.
+COSM_APP_DIR="${REPO_ROOT}/rustnt/tools/cosm-app"
+COSM_APP_BIN="${COSM_APP_DIR}/target/debug/cosm-app"
+(cd "${COSM_APP_DIR}" && cargo build --quiet)
+KEYS_DIR="${TMP_DIR}/keys"
+PKG_DIR="${TMP_DIR}/pkg-gui"
+"${COSM_APP_BIN}" keygen --out-dir "${KEYS_DIR}" >/dev/null
+"${COSM_APP_BIN}" pack "${FIXTURES}/winpe_gui.exe" \
+  --name winpe-gui --version 1.0.0 --entry hello_win.exe \
+  --out "${PKG_DIR}" --key "${KEYS_DIR}/signing.key" >/dev/null
+
+run_signed_case() {
+  local name="$1" mode="$2" expect_sub="$3" forbid_sub="$4"
+  shift 4
+  local extra=("$@")
+  local esp="${TMP_DIR}/esp-${name}"
+  local vars="${TMP_DIR}/vars-${name}.fd"
+  local ser="${TMP_DIR}/serial-${name}.txt"
+  mkdir -p "${esp}/EFI/BOOT" "${esp}/EFI/RustNT"
+  cp "${EFI_BIN}" "${esp}/EFI/BOOT/BOOTX64.EFI"
+  cp "${OWN_DLL}" "${esp}/EFI/RustNT/kernel32.dll"
+  cp "${FIXTURES}/user32.dll" "${esp}/EFI/RustNT/user32.dll"
+  cp "${FIXTURES}/gdi32.dll" "${esp}/EFI/RustNT/gdi32.dll"
+  cp "${PKG_DIR}/hello_win.exe" "${esp}/EFI/RustNT/hello_win.exe"
+  cp "${PKG_DIR}/manifest.json" "${esp}/EFI/RustNT/manifest.json"
+  cp "${PKG_DIR}/signature.ed25519" "${esp}/EFI/RustNT/signature.ed25519"
+  cp "${KEYS_DIR}/verify.key" "${esp}/EFI/RustNT/verify.key"
+  case "${mode}" in
+    OK) ;;
+    TAMPER_PE)
+      python3 -c 'p="'"${esp}/EFI/RustNT/hello_win.exe"'"; b=bytearray(open(p,"rb").read()); b[-1]^=1; open(p,"wb").write(b)'
+      ;;
+    TAMPER_SIG)
+      python3 -c 'p="'"${esp}/EFI/RustNT/signature.ed25519"'"; s=open(p).read().strip(); c="0" if s[0]!="0" else "1"; open(p,"w").write(c+s[1:]+"\n")'
+      ;;
+    MISSING_SIG)
+      rm -f "${esp}/EFI/RustNT/signature.ed25519"
+      ;;
+    *)
+      echo "ERROR: unknown signed mode '${mode}'" >&2
+      exit 1
+      ;;
+  esac
+  cp "${OVMF_VARS_SRC}" "${vars}"
+  timeout 12 qemu-system-x86_64 \
+    -machine q35 -m 512M -vga std \
+    -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
+    -drive if=pflash,format=raw,file="${vars}" \
+    -drive format=raw,file=fat:rw:"${esp}" \
+    -net none -display none -serial file:"${ser}" -no-reboot >/dev/null 2>&1 || true
+  local out
+  out="$(tr '\r\n' '  ' < "${ser}" 2>/dev/null || true)"
+  if [[ "${out}" != *"${expect_sub}"* ]]; then
+    echo "FAIL: ${name} missing expected '${expect_sub}'" >&2
+    echo "serial: ${out}" >&2
+    exit 1
+  fi
+  if [[ -n "${forbid_sub}" && "${out}" == *"${forbid_sub}"* ]]; then
+    echo "FAIL: ${name} contains forbidden '${forbid_sub}'" >&2
+    exit 1
+  fi
+  local extra_sub
+  for extra_sub in "${extra[@]}"; do
+    if [[ "${out}" != *"${extra_sub}"* ]]; then
+      echo "FAIL: ${name} missing extra marker '${extra_sub}'" >&2
+      echo "serial: ${out}" >&2
+      exit 1
+    fi
+  done
+  echo "PASS: ${name} (${expect_sub})"
+  PASS_COUNT=$((PASS_COUNT + 1))
+}
+
+run_signed_case signed_ok OK "WIN_CONSOLE_PASS ret=42" "WIN_CONSOLE_FAIL" "COSM-RUSTNT: PKG VERIFIED"
+run_signed_case signed_tampered_pe TAMPER_PE "WIN_CONSOLE_FAIL PkgHashMismatch" "WIN_CONSOLE_PASS"
+run_signed_case signed_bad_sig TAMPER_SIG "WIN_CONSOLE_FAIL PkgBadSignature" "WIN_CONSOLE_PASS"
+run_signed_case signed_missing_sig MISSING_SIG "WIN_CONSOLE_FAIL PkgFileMissing" "WIN_CONSOLE_PASS"
+
 echo "PASS: ${PASS_COUNT} COSM-KERNEL RustNT Win console cases verified."
