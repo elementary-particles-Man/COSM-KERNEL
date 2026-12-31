@@ -1,157 +1,152 @@
-# TUFF-Call ABI & CPL3 隔離 最小接続仕様ドラフト
+# TUFF-Call ABI & CPL3 隔離 接続仕様（確定版）
 
-> 状態: **DRAFT（レビュー待ち・新規決定事項のみ承認対象）**
-> 基準コミット: `4a092424cdf39064122e5464f375edb87b3ebd65`
+> 状態: **ACCEPTED（D1〜D4 採用・整合 1〜8 反映済み）**
+> 基準コミット: `8cae154cfaf191849406d89195a5503edc6dc88d`
 > 関連正本: [COSM_PAL_MAPPING.md](./COSM_PAL_MAPPING.md), [ARCHITECTURE.md](./ARCHITECTURE.md)
 
-本書は、COSM-KERNEL 本体と RustNT を **CPL3 隔離・COSM 物理資源管理権限・RustNT 独立復旧・完全決定論** を維持したまま接続するための最小仕様ドラフトである。カーネル全体の再設計は行わない。
+本書は、COSM-KERNEL 本体と RustNT を **CPL3 隔離・COSM 物理資源管理権限・RustNT 独立復旧・完全決定論** を維持したまま接続するための確定仕様である。既存設計の再審議・カーネル全体の再設計は行わない。
 
 ---
 
-## 1. 既存設計から導出可能な事項（再審議しない）
+## 1. 確定した設計方針（D1〜D4）
 
-以下は既存コード・確定文書で規定済みであり、本ドラフトでは前提として継承する。
+| ID | 決定事項 | 採用内容 |
+|----|----------|----------|
+| **D1** | wire opcode 体系 | カテゴリ別 opcode 方式（第 2.2 節） |
+| **D2** | x86_64 侵入機構 | **`SYSCALL` / `SYSRET`** 方式（明示的スタック切替＋安全な `IRETQ` フォールバック） |
+| **D3** | フレーム受け渡し | ユーザー空間 → カーネル空間バッファへの明示的コピー方式（TOCTOU 防止・引数欠落ゼロ） |
+| **D4** | ユーザ仮想アドレス配置 | 用途別固定領域・領域内決定論的割当方式（第 3.2 節） |
 
-- **権限境界**: 物理メモリ・ページテーブル・割り込み・ドメイン寿命の正本は COSM-KERNEL 側が保持する。RustNT の論理ストア（`BTreeMap` 等）は Mock 専用とし、本番では実物理ページを正本とする。
-- **隔離原則**: ユーザー PE / DLL は CPL3 で実行し、カーネル空間・他ドメインへの直接アクセスを許さない。
-- **世代・epoch 整合**: すべての呼出は `boot_epoch`・`domain_epoch`・`seq`（および資源参照の `generation`、`subject.exec_epoch`）を必須とし、失効・不一致要求は fail-closed で拒否する。
-- **型付きペイロード契約**: `CosmCallFrame`（`version = 1`）および `CosmCallPayload` の全引数を 1 ビットも欠落させずに運ぶ（`4a09242` で確立済み）。
-- **既存資産保全**: `pe-runtime`・自作 `kernel32`/`user32`/`gdi32`・`rustnt_xwin`（Xwin 境界）・`rustnt_pkg`（Ed25519 + SHA-256）・`cosm-app`（署名・更新・ロールバック・配布）および QEMU 5 段階テストをすべて維持する。
-- **既存 ABI 型**: `rustnt_abi` に `NtStatus`・`Handle`・`IoStatusBlock`・`UnicodeString`・`ObjectAttributes`・`ClientId`・`X64SyscallFrame`（64 bytes, 8-byte align）が定義済み。
-- **クリーンルーム原則**: Microsoft 製 OS / ローダー / システム DLL を一切介在させない。
-
----
-
-## 2. 共通 ABI 意味契約（アーキテクチャ非依存）
-
-### 2.1 `TUFF-Call` 呼出フレーム（概念契約）
-
-```text
-TuffCallHeader (little-endian, 8-byte aligned):
-  magic:        u32   // 新規決定: 例 0x5455_4646 ("TUFF")
-  version:      u16   // 既存導出: COSM_CALL_FRAME_VERSION (1)
-  opcode:       u16   // 下記 2.2 の論理 opcode
-  flags:        u32   // 予約（0 以外は INVALID_PARAMETER）
-  payload_len:  u32   // 後続 payload のバイト長
-  boot_epoch:   u64
-  domain_epoch: u64
-  seq:          u64
-```
-
-- ユーザー空間から渡されるフレームポインタ・`payload_len` は **COSM-KERNEL 側で境界検証・カーネル側バッファへのコピー後に解釈**する（TOCTOU 防止）。
-- 未対応 `version`・未定義 `opcode`・非ゼロ `flags`・`payload_len` 不一致は即座に拒否し、状態を変更しない。
-
-### 2.2 `CosmOp` / `CosmCallPayload` ↔ `TUFF-Call` opcode 対応案
-
-> ※ 具体的な opcode 数値は **第 5 節の新規決定事項（D1）** とする。
-
-| 提案 opcode | `CosmOp` | `CosmCallPayload` / query | 必須入力 | 返却値 |
-|-------------|----------|---------------------------|----------|--------|
-| `0x0001` | `DomainCreate` | `DomainCreate` | `quota_pages` | `(slot, generation)` |
-| `0x0002` | `DomainDestroy` | `DomainDestroy` | `domain` | `()` |
-| `0x0003` | `TaskCreate` | `TaskCreate` | `domain` | `(slot, generation)` |
-| `0x0010` | `VmReserve` | `VmReserve` | `domain`, `range{addr, len}` | `()` |
-| `0x0011` | `VmMap` | `VmMap` | `domain`, `range{addr, len}`, `prot` | `()` |
-| `0x0012` | `VmProtect` | `VmProtect` | `domain`, `range{addr, len}`, `prot` | `()` |
-| `0x0013` | `VmUnmap` | `VmUnmap` | `domain`, `range{addr, len}` | `()` |
-| `0x0020` | `WaitArm` | `WaitArm` | `task`, `wait_seq`, `deadline_ns?` | `()` |
-| `0x0021` | `WaitWake` | `WaitWake` | `task`, `wait_seq`, `status` | `woke: u64 (0/1)` |
-| `0x0030` | `ObjectOpen` | `ObjectOpen` | `namespace_hash`, `subject{task, exec_epoch}`, `mode` | `(slot, generation)` |
-| `0x0031` | `ObjectCheck` | read-only query | `namespace_hash`, `subject{task, exec_epoch}`, `mode` | `ObjectCheckResult` |
-| `0x0040` | `IoSubmit` | `IoSubmit` | `key{boot, domain, seq}`, `target`, `offset`, `len`, `is_write` | `()` |
-| `0x0041` | `IoCancel` | `IoCancel` | `key{boot, domain, seq}` | `cancelled: u64 (0/1)` |
-| `0x0042` | `IoQuery` | read-only query | `key{boot, domain, seq}` | `found + Completion` |
-| `0x0050` | `StoreCommit` | `StoreCommit` | `key`, `data_id`, `expected_gen` | `(new_gen, committed)` |
-| `0x0060` | `RevokeBarrier` | `RevokeBarrier` | `authority_epoch` | `()` |
-| `0x0070` | `AuditEmit` | `AuditEmit` | `key`, `kind`, `status` | `audit_seq` |
-| `0x0080` | `QueryAuthorityEpoch` | read-only query | なし | `authority_epoch` |
-
-- `VmMap` / `VmProtect` は **4 引数パックによる `range.len` 欠落を禁止**し、必ず `payload` 構造体として `addr`, `len`, `prot` を同時に渡す。
-- `ObjectOpen` / `ObjectCheck` は `subject.task.generation` と `subject.exec_epoch` を必ず渡す。
-- `IoSubmit` / `IoCancel` / `IoQuery` は `RequestKey` 全 3 フィールドと `target.generation` を必ず渡す。
-
-### 2.3 呼出・返却・エラー変換契約
-
-```text
-TuffCallReply (little-endian, 8-byte aligned):
-  status: i32   // NtStatus 互換（>= 0 成功、< 0 失敗）
-  _pad:   u32   // 0
-  val0:   u64
-  val1:   u64
-```
-
-最小エラー変換表（COSM 内部結果 → `NtStatus`）:
-
-| COSM 側条件 | `NtStatus` | 備考 |
-|-------------|------------|------|
-| 成功 | `STATUS_SUCCESS` (`0`) | 副作用確定済 |
-| 未実装 / 未接続 | `STATUS_NOT_IMPLEMENTED` | 成功を偽装しない |
-| 未知 opcode / version / flags / 長さ不整合 | `STATUS_INVALID_PARAMETER` | 状態変更なし |
-| 無効・失効 `generation` / `exec_epoch` / `domain_epoch` | `STATUS_ACCESS_DENIED` | fail-closed |
-| `UserRange` 境界逸脱 / 未マップアクセス | `STATUS_ACCESS_VIOLATION` | 呼出元ドメインのみ失敗 |
-| 既存マップ衝突 / 上限超過 | `STATUS_CONFLICTING_ADDRESSES` | |
-| 対象未検出 | `STATUS_OBJECT_NAME_NOT_FOUND` | |
-| `StoreCommit` の `expected_gen` 不一致 | `STATUS_RETRY` または `committed = 0` | 呼出元が再試行判定 |
-| 取消済 I/O | `STATUS_CANCELLED` | 完了通知と排他 |
+既存 TUFF-Call 設計との照合（整合項目 8）: リポジトリ内（`COSM-KERNEL/src`, `rustnt/docs`, `rustnt/crates/pal`, `docs`）に既定の TUFF-Call opcode 番号表・実装は存在しないことを確認済み。将来、別正本で既定番号・権限契約が確定した場合はそちらを優先する。
 
 ---
 
-## 3. CPL3 実行環境・アドレス空間隔離（共通意味契約）
+## 2. 共通 ABI 意味契約（アーキテクチャ非依存・wire 固定レイアウト）
 
-1. **ドメイン単位のページテーブル分離**:
-   - 各 RustNT ドメインは独立したユーザアドレス空間ルート（x86_64 では CR3 / PML4）を持つ。
-   - カーネル空間ページには `USER_ACCESSIBLE` を付与せず、ユーザ空間からは読取・書込・実行のいずれも不可とする。
-   - ユーザ空間は `0x0000_0000_0001_0000 ..= 0x0000_7FFF_FFFF_FFFF`（`USER_ADDR_MAX`）内に収める。
-2. **W^X 方針**:
-   - コード領域は `ExecuteRead`、データ/スタック/PEB/TEB/TLS は `ReadWrite`（`NO_EXECUTE`）。
-   - PE ロード時の一時的書込可能マッピングは、再配置・IAT 結合完了後に保護属性を切り替える。
-3. **スレッド固有領域**:
-   - 同一プロセス内でも TEB / TLS スロットはスレッドごとに一意のユーザページへ配置する（固定単一アドレスの共有を廃止）。
-4. **ユーザ例外の局所化 & 独立復旧**:
-   - CPL3 で発生した `#PF` / `#GP` / `#UD` / `#DE` はカーネルパニックにしない。
-   - 例外を起こしたタスク／ドメインのみを停止し、`AuditEmit` を記録した上で、カーネルおよび他ドメインの実行を継続する。
-   - ドメイン破棄時は当該ドメインの全ページフレーム・ハンドル・待機・未完 I/O を回収し、`domain_epoch` / `authority_epoch` を前進させて旧参照を無効化する。
+Rust 内部の型レイアウト（`#[repr(Rust)]` や enum discriminant の暗黙配置）には一切依存しない。**全マルチバイト整数は little-endian（LE）**、全オフセット・幅を明示する。
+
+### 2.1 要求ヘッダ `TuffCallHeader`（40 bytes、8-byte aligned）
+
+| Offset | Width | Field | 符号化 / 制約 |
+|--------|-------|-------|---------------|
+| `0x00` | 4 | `magic` | **LE バイト列 `[0x54, 0x55, 0x46, 0x46]`（ASCII `"TUFF"`、`u32::from_le_bytes(*b"TUFF") == 0x4646_5554`）** |
+| `0x04` | 2 | `version` | `u16` LE。現行 `1`（`COSM_CALL_FRAME_VERSION`） |
+| `0x06` | 2 | `opcode` | `u16` LE。第 2.2 節のカテゴリ別番号 |
+| `0x08` | 4 | `flags` | `u32` LE。予約、`0` 以外は `STATUS_INVALID_PARAMETER` |
+| `0x0C` | 4 | `payload_len` | `u32` LE。直後に続く型付き payload の厳密なバイト長 |
+| `0x10` | 8 | `boot_epoch` | `u64` LE。カーネル実 `boot_epoch` と照合 |
+| `0x18` | 8 | `domain_epoch` | `u64` LE。呼出元ドメインの実 `domain_epoch` と照合 |
+| `0x20` | 8 | `seq` | `u64` LE。ドメイン内の要求シーケンス番号 |
+
+**セキュリティ不変条件（整合項目 7）**:
+- 呼出元の権限・`boot_epoch`・`domain_epoch`・`subject.task`・`subject.exec_epoch` は、**必ずカーネル側の実行コンテキスト（現在のドメイン/タスク表）と照合する**。入力フレームの自己申告値のみを信用してはならない。
+- 不一致・失効・権限不足の場合は状態変更を行わず `STATUS_ACCESS_DENIED` で拒否する。
+- ユーザー空間のポインタはカーネル側固定バッファへコピーした後にのみ解析する（TOCTOU 防止）。
+
+### 2.2 カテゴリ別 opcode & 型付き Payload（wire 固定幅）
+
+共通プリミティブ符号化（すべて LE）:
+- `ResourceRef` (16 B): `slot: u64` (`+0x00`), `generation: u64` (`+0x08`)
+- `SubjectRef` (24 B): `task: ResourceRef` (`+0x00`), `exec_epoch: u64` (`+0x10`)
+- `UserRange` (16 B): `addr: u64` (`+0x00`), `len: u64` (`+0x08`)
+- `RequestKey` (24 B): `boot_epoch: u64` (`+0x00`), `domain_epoch: u64` (`+0x08`), `seq: u64` (`+0x10`)
+- `VmProtection` (`u32`): `0=None`, `1=ReadOnly`, `2=ReadWrite`, `3=ExecuteRead`, `4=ExecuteReadWrite`
+- `ObjectOpenMode` (`u32`): `0=Read`, `1=Write`, `2=ReadWrite`, `3=Execute`
+- `ObjectCheckResult` (`u32`): `0=Allowed`, `1=Denied`, `2=Invisible`
+- `AuditEventKind` (`u32`): `0=DomainStart`, `1=DomainStop`, `2=RevokeBarrier`, `3=AccessDenied`, `4=SyscallError`, `5=StoreCommit`, `6=PanicRecovery`
+
+| Opcode | Operation | Req Payload Len & Layout | Reply Payload Len & Layout |
+|--------|-----------|--------------------------|----------------------------|
+| `0x0001` | `DomainCreate` | `8 B`: `quota_pages: u64` | `16 B`: `domain: ResourceRef` |
+| `0x0002` | `DomainDestroy` | `16 B`: `domain: ResourceRef` | `0 B` |
+| `0x0003` | `TaskCreate` | `16 B`: `domain: ResourceRef` | `16 B`: `task: ResourceRef` |
+| `0x0010` | `VmReserve` | `32 B`: `domain(16), range(16)` | `0 B` |
+| `0x0011` | `VmMap` | `40 B`: `domain(16), range(16), prot:u32, _pad:u32` | `0 B` |
+| `0x0012` | `VmProtect` | `40 B`: `domain(16), range(16), prot:u32, _pad:u32` | `0 B` |
+| `0x0013` | `VmUnmap` | `32 B`: `domain(16), range(16)` | `0 B` |
+| `0x0020` | `WaitArm` | `40 B`: `task(16), wait_seq:u64, has_deadline:u32, _pad:u32, deadline_ns:u64` | `0 B` |
+| `0x0021` | `WaitWake` | `32 B`: `task(16), wait_seq:u64, status:i32, _pad:u32` | `8 B`: `woke:u32, _pad:u32` |
+| `0x0030` | `ObjectOpen` | `40 B`: `namespace_hash:u64, subject(24), mode:u32, _pad:u32` | `24 B`: `result:u32, _pad:u32, handle:ResourceRef(16)` |
+| `0x0031` | `ObjectCheck` | `40 B`: `namespace_hash:u64, subject(24), mode:u32, _pad:u32` | `8 B`: `result:u32, _pad:u32` |
+| `0x0040` | `IoSubmit` | `64 B`: `key(24), target(16), offset:u64, len:u64, is_write:u32, _pad:u32` | `0 B` |
+| `0x0041` | `IoCancel` | `24 B`: `key(24)` | `8 B`: `cancelled:u32, _pad:u32` |
+| `0x0042` | `IoQuery` | `24 B`: `key(24)` | **`48 B`**: `found:u32, _pad:u32, key(24), comp_status:i32, _pad2:u32, information:u64` |
+| `0x0050` | `StoreCommit` | `40 B`: `key(24), data_id:u64, expected_gen:u64` | `16 B`: `new_generation:u64, committed:u32, _pad:u32` |
+| `0x0060` | `RevokeBarrier` | `8 B`: `authority_epoch:u64` | `0 B` |
+| `0x0070` | `AuditEmit` | `32 B`: `key(24), kind:u32, status:i32` | `8 B`: `audit_seq:u64` |
+| `0x0080` | `QueryAuthorityEpoch` | `0 B` | `8 B`: `authority_epoch:u64` |
+
+※ `IoQuery` の返却 payload は **`found` + `Completion` の全情報（`key{boot, domain, seq}`, `status`, `information`）を一切欠落させずに保持**する（整合項目 4）。
+
+### 2.3 返却ヘッダ `TuffCallReplyHeader`（16 bytes、8-byte aligned）
+
+| Offset | Width | Field | 符号化 / 制約 |
+|--------|-------|-------|---------------|
+| `0x00` | 4 | `magic` | LE バイト列 `b"TUFF"`（`0x4646_5554`） |
+| `0x04` | 2 | `version` | `u16` LE（`1`） |
+| `0x06` | 2 | `reserved` | `0` |
+| `0x08` | 4 | `status` | `i32` LE（`NtStatus`。**成功判定は `status >= 0`、失敗は `status < 0`** — 既存 `rustnt_abi::nt_success` と統一） |
+| `0x0C` | 4 | `payload_len` | `u32` LE。直後に続く返却 payload の厳密なバイト長 |
+
+`status < 0` の場合、返却 payload は原則 `0 B`（`ObjectOpen` の拒否など明示契約がある場合を除く）。未対応／未知エラー時は `STATUS_UNSUCCESSFUL` に正規化する。
 
 ---
 
-## 4. x86_64 固有の実装方式（共通意味契約と分離）
+## 3. CPL3 実行環境・アドレス空間隔離
 
-以下は `COSM-KERNEL` の x86_64 ターゲットに対する具体的な実装手段であり、将来の他アーキテクチャでは同等の機構に差し替える。
+### 3.1 共通意味契約
+- 各 RustNT ドメインは独立したユーザアドレス空間ルートを持つ。
+- カーネルページは `USER_ACCESSIBLE` を持たない。
+- W^X を原則とし、PE ロード後のコードは `ExecuteRead`、データ/スタック/PEB/TEB/TLS は `ReadWrite | NO_EXECUTE`。
+- ユーザ由来例外（`#PF` / `#GP` / `#UD` / `#DE`）はカーネル停止させず、当該タスク／ドメインのみを停止・回収し、監査記録のうえカーネルおよび他ドメインを継続する。
 
-1. **GDT / TSS 拡張（`COSM-KERNEL/src/gdt.rs`）**:
-   - 既存: `kernel_code`, `kernel_data`, `tss`（`DOUBLE_FAULT_IST_INDEX` のみ）。
-   - 追加: `user_code`（DPL=3）, `user_data`（DPL=3）、および `TSS.privilege_stack_table[0]`（`RSP0`: trap / syscall 侵入用カーネルスタック）。
-   - `SYSRET` 互換のためセレクタ順序を `kernel_code`, `kernel_data`, `user_data`, `user_code`（`STAR` MSR 制約に適合）とする。
-2. **ページング拡張（`COSM-KERNEL/src/memory/paging.rs`）**:
-   - 既存 2 MiB sparse identity map をカーネル用テンプレートとして維持し、ドメイン生成時に **4 KiB ページ対応のユーザマッピング関数**（`USER_ACCESSIBLE` ビット付き）を追加する。
-   - `CanonicalFrameAllocator` を通じて物理フレームを割り当て、ドメイン破棄時に解放する。
-3. **Trap Entry / Return 経路**:
-   - **入口候補**: `syscall`/`sysret`（`EFER.SCE`, `STAR`, `LSTAR`, `SFMASK`）と `int 0x80`（互換/初期疎通）の 2 案あり、第 5 節 **D2** で確定する。
-   - 共通レジスタ保存には既存の `rustnt_abi::X64SyscallFrame`（64 bytes: `rax, r10, rdx, r8, r9, rsp, rip, rflags`）を再利用する。
-   - `rax` = `TuffCallHeader` ポインタ（または番号）、返却 `rax` = `NtStatus`（符号拡張）。`rflags` には `IF` を復元し、ユーザ `rip` が `USER_ADDR_MAX` 以下かつ canonical であることを `sysret` 前に必ず検証する。
-4. **例外ハンドラ分岐（`COSM-KERNEL/src/interrupts.rs`）**:
-   - 割込スタックフレームの `CS & 3 == 3`（CPL3 由来）であれば、カーネル停止ではなくユーザ例外局所化ハンドラへ遷移する。
-   - `CS & 3 == 0`（CPL0 由来）は従来どおり fatal 停止経路を維持する。
+### 3.2 用途別固定領域・決定論的割当（D4）
 
----
-
-## 5. 新規決定が必要な事項（承認対象リスト）
-
-既存設計からは一意に決まらない以下の **4 点のみ** を明示的な決定対象とする。
-
-| ID | 決定項目 | 推奨案 | 代替案 |
-|----|----------|--------|--------|
-| **D1** | `TuffCallHeader.magic` と wire opcode 番号体系（第 2.2 節） | `magic = 0x5455_4646 ("TUFF")`, 第 2.2 節のカテゴリ別番号 | 連番 `0..N` |
-| **D2** | x86_64 の `TUFF-Call` 侵入機構 | **`syscall`/`sysret`**（高速・標準、`X64SyscallFrame` と一致） | 初期疎通のみ `int 0x80` |
-| **D3** | `TUFF-Call` 入力フレームの受け渡し方式 | ユーザ空間に置いた `TuffCallHeader + Payload` のポインタをカーネル側へコピー（引数欠落ゼロ） | 小型操作のみレジスタ直渡し + 大型のみメモリ |
-| **D4** | ユーザドメインの標準仮想アドレス配置（PE/DLL/スタック/TEB/PEB/TLS） | 固定領域ベース（例: PE `0x0000_0001_0000_0000`、DLL `0x0000_0002_0000_0000`、Stack `0x0000_7FFF_F000_0000`、TEB/TLS `0x0000_0003_0000_0000 + tid * 0x10000`） | 動的割り当て（ASLR 無効で決定的） |
+| 用途 | 仮想アドレス範囲（x86_64 48-bit canonical ユーザ空間） | 割当方針 |
+|------|-------------------------------------------------------|----------|
+| Guard (NULL) | `0x0000_0000_0000_0000 .. 0x0000_0000_0001_0000` | 常時未マップ |
+| アプリ PE イメージ | `0x0000_0001_0000_0000 .. 0x0000_0001_FFFF_FFFF` | 決定論的固定ベース |
+| 自作 DLL 群 | `0x0000_0002_0000_0000 .. 0x0000_0002_FFFF_FFFF` | スロット固定配置 |
+| スレッド別 TEB / TLS | `0x0000_0003_0000_0000 + tid * 0x10000` | スレッドごとに 1 ページ以上分離 |
+| ユーザヒープ / VM | `0x0000_0010_0000_0000 .. 0x0000_007F_FFFF_FFFF` | 領域内決定論的バンプ/フリーリスト |
+| ユーザスタック | `0x0000_7FFF_E000_0000 .. 0x0000_7FFF_F000_0000` | スレッド別ガードページ付き |
 
 ---
 
-## 6. 段階的実装順序（承認後）
+## 4. x86_64 固有実装方式（SYSCALL / SYSRET・安全な返却）
 
-1. `COSM-KERNEL/src/gdt.rs`: `user_code` / `user_data` / `TSS.RSP0` 追加（既存 QEMU 16 ケース回帰なし）
-2. `COSM-KERNEL/src/interrupts.rs`: `CS & 3 == 3` 判定によるユーザ例外局所化フック追加
-3. `COSM-KERNEL/src/memory/paging.rs`: 4 KiB ユーザページ map/protect/unmap とドメイン別 PML4 生成・解放
-4. `TUFF-Call` ディスパッチャ（`CosmCallPayload` ↔ wire 往復）実装＋QEMU で CPL3 プローブ実行（正常 `TUFF-Call` / 不正アドレス `#PF` 隔離終了 / カーネル継続の 3 点を検証）
-5. `rustnt/crates/pal` の `CosmTransport` 実装を実 `TUFF-Call` へ接続（全 5 段階テスト＋署名検証 16 ケースを維持）
+### 4.1 GDT / TSS（`COSM-KERNEL/src/gdt.rs`）
+- `SYSRET` 制約（`STAR` MSR）を満たすセレクタ順序: `kernel_code`, `kernel_data`, `user_data` (DPL=3), `user_code` (DPL=3), `tss`。
+- `TSS.privilege_stack_table[0]`（`RSP0`）は **割込・例外時の Ring3 → Ring0 遷移用** として設定する。
+- **重要（整合項目 2）**: `SYSCALL` 命令は `TSS.RSP0` による自動スタック切替を行わない。入口アセンブリで **明示的に** カーネルスタックへ切り替える。
+
+### 4.2 `SYSCALL` 入口契約
+1. `SYSCALL` 突入時、CPU は `RCX = user RIP`, `R11 = user RFLAGS`, `RIP = LSTAR`, `RSP = user RSP`（未切替）。`SFMASK` で `IF`（および `DF` / `TF`）をクリアする。
+2. `swapgs`（per-CPU 領域を使用）でカーネル GS ベースへ切替。
+3. ユーザ `RSP` を per-CPU スロットへ退避し、**明示的に当該タスクのカーネルスタックへ `RSP` を切替**。
+4. `user RIP (RCX)`, `user RFLAGS (R11)`, `user RSP`, 呼出元引数レジスタ（`RDI = req_ptr`, `RSI = req_len`, `RDX = reply_ptr`, `R10 = reply_cap`）および callee-saved レジスタをカーネルスタック上に保存。
+5. `req_ptr..req_ptr+req_len` および `reply_ptr..reply_ptr+reply_cap` が `USER_ADDR_MAX` 内の有効ユーザ領域であることを検証後、`req` をカーネルバッファへコピーしてディスパッチ。
+
+### 4.3 `SYSRET` 返却条件検証と `IRETQ` フォールバック（整合項目 3）
+`SYSRETQ` 実行前に以下を**すべて検証**する:
+- 復帰先 `RCX`（user `RIP`）が **canonical かつ `0x0000_0000_0001_0000 <= rip <= 0x0000_7FFF_FFFF_FFFF`**。
+- 復帰先 `R11`（user `RFLAGS`）の予約ビットをマスク（`IF = 1`, `IOPL = 0`, `TF/RF/NT` は安全値へ正規化）。
+- 非 canonical・カーネル空間指し・不正セレクタ等で `SYSRETQ` が安全でない場合は:
+  - 正常復帰可能な特殊フレーム（全レジスタ厳密復元が必要な場合）は **`IRETQ`** 経路へ分岐（`SS/RSP/RFLAGS/CS/RIP` を構築して `iretq`）。
+  - ユーザ `RIP` 自体が不正（非 canonical 等）であれば復帰せず、**当該タスク／ドメインを局所的に異常終了**させ（`AuditEmit` 記録）、カーネル／他ドメインへ影響を与えない。
+
+### 4.4 例外ハンドラ分岐（`COSM-KERNEL/src/interrupts.rs`）
+- 割込スタックフレームの `CS & 3 == 3`（CPL3 由来）を判定し、カーネル停止（`fatal_exception_halt`）ではなくユーザ例外局所化ハンドラへ遷移する。
+- `CS & 3 == 0`（CPL0 由来）は従来どおり fatal 停止経路を維持する。
+
+---
+
+## 5. 段階的実装チェックリスト
+
+1. [x] 接続仕様確定（D1〜D4・整合 1〜8 反映）
+2. [ ] `COSM-KERNEL/src/gdt.rs`: `user_code` / `user_data` / `TSS.RSP0` 追加
+3. [ ] `COSM-KERNEL/src/interrupts.rs`: `CS & 3 == 3` 判定によるユーザ例外局所化フック追加
+4. [ ] `COSM-KERNEL/src/memory/paging.rs`: 4 KiB ユーザページ map/protect/unmap・ドメイン別 PML4 生成/解放
+5. [ ] `TUFF-Call` ディスパッチャ（wire LE codec + `SYSCALL`/`SYSRET`/`IRETQ` 経路）実装＋QEMU CPL3 プローブ
+6. [ ] `rustnt/crates/pal` の `CosmTransport` を実 `TUFF-Call` へ接続
+7. [ ] 実 PE / DLL の CPL3 実行・独立復旧・Xwin 実接続

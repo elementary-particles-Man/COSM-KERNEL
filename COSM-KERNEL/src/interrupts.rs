@@ -99,12 +99,77 @@ pub fn run_exception_probe() -> ! {
     unreachable!("invalid opcode probe returned");
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserFaultKind {
+    PageFault,
+    GeneralProtection,
+    InvalidOpcode,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct UserFaultInfo {
+    pub kind: UserFaultKind,
+    pub rip: u64,
+    pub rsp: u64,
+    pub cs: u64,
+    pub error_code: u64,
+    pub fault_addr: u64,
+}
+
+pub type UserFaultHandler = fn(UserFaultInfo) -> !;
+
+static USER_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
+static USER_FAULT_HANDLER: Mutex<Option<UserFaultHandler>> = Mutex::new(None);
+
+#[inline]
+pub const fn is_user_mode_cs(cs: u64) -> bool {
+    (cs & 3) == 3
+}
+
+pub fn set_user_fault_handler(handler: Option<UserFaultHandler>) {
+    *USER_FAULT_HANDLER.lock() = handler;
+}
+
+pub fn user_fault_count() -> u64 {
+    USER_FAULT_COUNT.load(Ordering::Relaxed)
+}
+
+fn dispatch_user_fault(info: UserFaultInfo) -> ! {
+    USER_FAULT_COUNT.fetch_add(1, Ordering::SeqCst);
+    serial_println!(
+        "COSM-CPL3: USER FAULT kind={:?} rip=0x{:x} rsp=0x{:x} cs=0x{:x} err=0x{:x} addr=0x{:x}",
+        info.kind,
+        info.rip,
+        info.rsp,
+        info.cs,
+        info.error_code,
+        info.fault_addr
+    );
+    let handler = *USER_FAULT_HANDLER.lock();
+    if let Some(f) = handler {
+        f(info);
+    }
+    fatal_exception_halt("UNHANDLED USER FAULT");
+}
+
 extern "x86-interrupt" fn page_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: x86_64::structures::idt::PageFaultErrorCode,
 ) {
     use x86_64::registers::control::Cr2;
-    serial_println!("EXCEPTION: PAGE FAULT at {:?}", Cr2::read());
+    let fault_addr = Cr2::read().as_u64();
+    let cs = stack_frame.code_segment;
+    if is_user_mode_cs(cs) {
+        dispatch_user_fault(UserFaultInfo {
+            kind: UserFaultKind::PageFault,
+            rip: stack_frame.instruction_pointer.as_u64(),
+            rsp: stack_frame.stack_pointer.as_u64(),
+            cs,
+            error_code: error_code.bits(),
+            fault_addr,
+        });
+    }
+    serial_println!("EXCEPTION: PAGE FAULT at 0x{:x}", fault_addr);
     serial_println!("Error Code: {:?}\n{:#?}", error_code, stack_frame);
     fatal_exception_halt("PAGE FAULT");
 }
@@ -113,6 +178,17 @@ extern "x86-interrupt" fn general_protection_handler(
     stack_frame: InterruptStackFrame,
     error_code: u64,
 ) {
+    let cs = stack_frame.code_segment;
+    if is_user_mode_cs(cs) {
+        dispatch_user_fault(UserFaultInfo {
+            kind: UserFaultKind::GeneralProtection,
+            rip: stack_frame.instruction_pointer.as_u64(),
+            rsp: stack_frame.stack_pointer.as_u64(),
+            cs,
+            error_code,
+            fault_addr: 0,
+        });
+    }
     serial_println!(
         "EXCEPTION: GENERAL PROTECTION FAULT, Error Code: 0x{:x}",
         error_code
@@ -129,7 +205,18 @@ extern "x86-interrupt" fn double_fault_handler(
     fatal_exception_halt("DOUBLE FAULT");
 }
 
-extern "x86-interrupt" fn invalid_opcode_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
+    let cs = stack_frame.code_segment;
+    if is_user_mode_cs(cs) {
+        dispatch_user_fault(UserFaultInfo {
+            kind: UserFaultKind::InvalidOpcode,
+            rip: stack_frame.instruction_pointer.as_u64(),
+            rsp: stack_frame.stack_pointer.as_u64(),
+            cs,
+            error_code: 0,
+            fault_addr: 0,
+        });
+    }
     fatal_exception_halt("INVALID OPCODE");
 }
 
