@@ -89,11 +89,39 @@ OVMF (open-source EDK2)  ->  BOOTX64.EFI (rustnt/uefi_runner, Rust, no_std)
   backend; `TUFF-Call` wire opcodes remain unconfirmed (see COSM_PAL_MAPPING
   OPEN items) and are not asserted here.
 
+## 4. Application build / sign / install / update / distribution
+
+- `rustnt/tools/cosm-app` (standalone std Rust tool, not a workspace member)
+  implements the clean-room app pipeline. No Microsoft OS/system DLLs are
+  accepted: the PE32+ import directory is parsed and every imported DLL must
+  be in the allowed set `kernel32.dll`, `user32.dll`, `gdi32.dll`; the
+  manifest's import list must match the parsed imports exactly.
+- `keygen` creates an Ed25519 key pair (`signing.key` 0600, `verify.key`);
+  `pack` builds `manifest.json` (schema `cosm-app/1`, name/version/entry/
+  payload SHA-256/size/imports/public key) and `signature.ed25519`
+  (Ed25519 over the exact manifest bytes) plus the payload file.
+- `verify` checks signature, public-key match, manifest hash, payload
+  SHA-256/size, PE import policy, and manifest-vs-PE import equality.
+- `install` copies only a verified package into
+  `ROOT/apps/NAME/VERSION/` and sets `ROOT/apps/NAME/current`; duplicate
+  installs are rejected unless `--force`.
+- `update` requires the new version to be strictly greater than `current`
+  (downgrade guard). `rollback` explicitly selects the highest installed
+  version below `current`.
+- `publish` verifies and stores a package under
+  `REPO/packages/NAME/VERSION/` and updates `REPO/index.json`
+  (`cosm-app-index/1`). `fetch` copies a named/versioned package out of the
+  repo, `list` enumerates the index. Fetched packages still require
+  `verify`/`install` (signature + payload hash re-checked).
+- Fixture `winpe_bad_import.c` -> `winpe_bad_import.exe` imports
+  `ADVAPI32.dll` and is used as the negative policy case.
+
 ## 4. Verification
 
 ```bash
 bash rustnt/scripts/run-win-test-env.sh   # workspace tests + PE runner + UEFI suite
 bash rustnt/uefi_runner/run_uefi_tests.sh  # 9 OVMF cases (real FAT32 ESP disk PE)
 bash rustnt/pe_runner/run_tests.sh         # 8 long-mode PE runner modes
-bash COSM-KERNEL/scripts/test-rustnt-win-console.sh  # COSM-KERNEL body hosts disk PE
+bash COSM-KERNEL/scripts/test-rustnt-win-console.sh  # COSM-KERNEL body hosts disk PE + GUI (12 cases)
+bash rustnt/scripts/test-cosm-app.sh      # 25 app build/sign/install/update/distribution checks
 ```

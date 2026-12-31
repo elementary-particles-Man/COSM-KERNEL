@@ -25,4 +25,9 @@ COMMON=(
   -o "${FIXTURES}/winpe_gui.exe" "${FIXTURES}/winpe_gui.c" \
   -lkernel32 -luser32 -lgdi32
 
-echo "Built kernel32.dll, kernel32_alt.dll, user32.dll, gdi32.dll, winpe_gui.exe"
+"${CC}" -Os -fno-stack-protector -fno-builtin -nostdlib -nostartfiles \
+  -Wl,-e,winpe_bad_import_entry -Wl,--subsystem,console \
+  -o "${FIXTURES}/winpe_bad_import.exe" "${FIXTURES}/winpe_bad_import.c" \
+  -ladvapi32
+
+echo "Built kernel32.dll, kernel32_alt.dll, user32.dll, gdi32.dll, winpe_gui.exe, winpe_bad_import.exe"
