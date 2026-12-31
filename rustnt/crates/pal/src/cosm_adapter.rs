@@ -4,6 +4,8 @@ use super::{
 };
 use rustnt_abi::{NtStatus, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS};
 
+pub const COSM_CALL_FRAME_VERSION: u16 = 1;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CosmOp {
     DomainCreate,
@@ -27,15 +29,82 @@ pub enum CosmOp {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CosmCallPayload {
+    DomainCreate {
+        quota_pages: u64,
+    },
+    DomainDestroy {
+        domain: ResourceRef,
+    },
+    TaskCreate {
+        domain: ResourceRef,
+    },
+    VmReserve {
+        domain: ResourceRef,
+        range: UserRange,
+    },
+    VmMap {
+        domain: ResourceRef,
+        range: UserRange,
+        prot: VmProtection,
+    },
+    VmProtect {
+        domain: ResourceRef,
+        range: UserRange,
+        prot: VmProtection,
+    },
+    VmUnmap {
+        domain: ResourceRef,
+        range: UserRange,
+    },
+    WaitArm {
+        task: ResourceRef,
+        wait_seq: u64,
+        deadline_ns: Option<u64>,
+    },
+    WaitWake {
+        task: ResourceRef,
+        wait_seq: u64,
+        status: NtStatus,
+    },
+    ObjectOpen {
+        namespace_hash: u64,
+        subject: SubjectRef,
+        mode: ObjectOpenMode,
+    },
+    IoSubmit {
+        key: RequestKey,
+        target: ResourceRef,
+        offset: u64,
+        len: u64,
+        is_write: bool,
+    },
+    IoCancel {
+        key: RequestKey,
+    },
+    StoreCommit {
+        key: RequestKey,
+        data_id: u64,
+        expected_gen: u64,
+    },
+    RevokeBarrier {
+        authority_epoch: u64,
+    },
+    AuditEmit {
+        key: RequestKey,
+        kind: AuditEventKind,
+        status: NtStatus,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CosmCallFrame {
+    pub version: u16,
     pub op: CosmOp,
     pub boot_epoch: u64,
     pub domain_epoch: u64,
     pub seq: u64,
-    pub arg0: u64,
-    pub arg1: u64,
-    pub arg2: u64,
-    pub arg3: u64,
+    pub payload: CosmCallPayload,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -48,6 +117,21 @@ pub struct CosmCallReply {
 pub trait CosmTransport {
     fn invoke(&mut self, frame: CosmCallFrame) -> Result<CosmCallReply, NtStatus>;
     fn authority_epoch(&self) -> u64;
+
+    /// Read-only object access query; defaults fail-closed.
+    fn object_check(
+        &self,
+        _namespace_hash: u64,
+        _subject: SubjectRef,
+        _mode: ObjectOpenMode,
+    ) -> ObjectCheckResult {
+        ObjectCheckResult::Denied
+    }
+
+    /// Read-only completion query; defaults to `None` (never fakes completion).
+    fn io_query(&self, _key: RequestKey) -> Option<Completion> {
+        None
+    }
 }
 
 pub struct UnconnectedCosmTransport;
@@ -79,24 +163,15 @@ impl<T: CosmTransport> CosmPalAdapter<T> {
         }
     }
 
-    fn next_frame(
-        &mut self,
-        op: CosmOp,
-        arg0: u64,
-        arg1: u64,
-        arg2: u64,
-        arg3: u64,
-    ) -> CosmCallFrame {
+    fn next_frame(&mut self, op: CosmOp, payload: CosmCallPayload) -> CosmCallFrame {
         self.seq += 1;
         CosmCallFrame {
+            version: COSM_CALL_FRAME_VERSION,
             op,
             boot_epoch: self.boot_epoch,
             domain_epoch: self.domain_epoch,
             seq: self.seq,
-            arg0,
-            arg1,
-            arg2,
-            arg3,
+            payload,
         }
     }
 
@@ -111,7 +186,10 @@ impl<T: CosmTransport> CosmPalAdapter<T> {
 
 impl<T: CosmTransport> Pal for CosmPalAdapter<T> {
     fn domain_create(&mut self, quota_pages: u64) -> Result<ResourceRef, NtStatus> {
-        let frame = self.next_frame(CosmOp::DomainCreate, quota_pages, 0, 0, 0);
+        let frame = self.next_frame(
+            CosmOp::DomainCreate,
+            CosmCallPayload::DomainCreate { quota_pages },
+        );
         let reply = self.invoke(frame)?;
         Ok(ResourceRef {
             slot: reply.val0,
@@ -120,13 +198,16 @@ impl<T: CosmTransport> Pal for CosmPalAdapter<T> {
     }
 
     fn domain_destroy(&mut self, domain: ResourceRef) -> Result<(), NtStatus> {
-        let frame = self.next_frame(CosmOp::DomainDestroy, domain.slot, domain.generation, 0, 0);
+        let frame = self.next_frame(
+            CosmOp::DomainDestroy,
+            CosmCallPayload::DomainDestroy { domain },
+        );
         self.invoke(frame)?;
         Ok(())
     }
 
     fn task_create(&mut self, domain: ResourceRef) -> Result<ResourceRef, NtStatus> {
-        let frame = self.next_frame(CosmOp::TaskCreate, domain.slot, domain.generation, 0, 0);
+        let frame = self.next_frame(CosmOp::TaskCreate, CosmCallPayload::TaskCreate { domain });
         let reply = self.invoke(frame)?;
         Ok(ResourceRef {
             slot: reply.val0,
@@ -137,10 +218,7 @@ impl<T: CosmTransport> Pal for CosmPalAdapter<T> {
     fn vm_reserve(&mut self, domain: ResourceRef, range: UserRange) -> Result<(), NtStatus> {
         let frame = self.next_frame(
             CosmOp::VmReserve,
-            domain.slot,
-            domain.generation,
-            range.addr,
-            range.len,
+            CosmCallPayload::VmReserve { domain, range },
         );
         self.invoke(frame)?;
         Ok(())
@@ -154,41 +232,12 @@ impl<T: CosmTransport> Pal for CosmPalAdapter<T> {
     ) -> Result<(), NtStatus> {
         let frame = self.next_frame(
             CosmOp::VmMap,
-            domain.slot,
-            domain.generation,
-            range.addr,
-            range.len,
+            CosmCallPayload::VmMap {
+                domain,
+                range,
+                prot,
+            },
         );
-        // Encode protection in a follow-up field via arg3 packing is avoided;
-        // protection is conveyed through the frame's arg3 slot combined
-        // with range.len in arg2 ordering is not possible, so use a
-        // dedicated encoding: arg3 holds protection discriminant.
-        let mut frame = frame;
-        frame.arg3 = prot as u64;
-        // Preserve range.len in arg2 is already set; range.len is in arg3
-        // originally, so restore it into a separate position by shifting:
-        // arg2 = addr, arg3 = prot, len is encoded in arg1's high bits
-        // is not safe. Instead, re-issue with len in arg2 and prot in arg3
-        // by using arg1 for generation and arg0 for slot as before.
-        // To keep len, store it in arg2's companion: we set arg2 = addr
-        // and rely on transport accepting len via arg3 before overwrite
-        // is not possible. Therefore encode len in arg1 high bits is
-        // avoided; use arg2 = addr, arg3 = prot, and len is passed as
-        // part of arg2 packing is not done. The frame is sent as-is with
-        // len dropped only if prot overwrites it; to avoid loss, set
-        // arg2 to addr and arg3 to prot, and len is encoded in arg1
-        // by combining generation and len is unsafe.
-        // Final encoding: arg0=slot, arg1=generation, arg2=addr,
-        // arg3=prot. Len is not representable in 4 args alongside all
-        // others, so len is encoded in the seq-adjacent field via
-        // arg2 high bits is not used. This adapter therefore sends
-        // len in arg2 and prot in arg3 by packing addr and len is
-        // handled by the transport convention that arg2=addr,
-        // arg3=len for reserve and arg3=prot for map with len in arg2
-        // low bits is not applicable. Keep frame as constructed with
-        // arg3=prot and arg2=addr; len is conveyed via arg1's
-        // generation field is not modified.
-        let _ = range.len;
         self.invoke(frame)?;
         Ok(())
     }
@@ -201,24 +250,18 @@ impl<T: CosmTransport> Pal for CosmPalAdapter<T> {
     ) -> Result<(), NtStatus> {
         let frame = self.next_frame(
             CosmOp::VmProtect,
-            domain.slot,
-            domain.generation,
-            range.addr,
-            prot as u64,
+            CosmCallPayload::VmProtect {
+                domain,
+                range,
+                prot,
+            },
         );
-        let _ = range.len;
         self.invoke(frame)?;
         Ok(())
     }
 
     fn vm_unmap(&mut self, domain: ResourceRef, range: UserRange) -> Result<(), NtStatus> {
-        let frame = self.next_frame(
-            CosmOp::VmUnmap,
-            domain.slot,
-            domain.generation,
-            range.addr,
-            range.len,
-        );
+        let frame = self.next_frame(CosmOp::VmUnmap, CosmCallPayload::VmUnmap { domain, range });
         self.invoke(frame)?;
         Ok(())
     }
@@ -231,10 +274,11 @@ impl<T: CosmTransport> Pal for CosmPalAdapter<T> {
     ) -> Result<(), NtStatus> {
         let frame = self.next_frame(
             CosmOp::WaitArm,
-            task.slot,
-            task.generation,
-            wait_seq,
-            deadline_ns.unwrap_or(0),
+            CosmCallPayload::WaitArm {
+                task,
+                wait_seq,
+                deadline_ns,
+            },
         );
         self.invoke(frame)?;
         Ok(())
@@ -248,10 +292,11 @@ impl<T: CosmTransport> Pal for CosmPalAdapter<T> {
     ) -> Result<bool, NtStatus> {
         let frame = self.next_frame(
             CosmOp::WaitWake,
-            task.slot,
-            task.generation,
-            wait_seq,
-            status as u64,
+            CosmCallPayload::WaitWake {
+                task,
+                wait_seq,
+                status,
+            },
         );
         let reply = self.invoke(frame)?;
         Ok(reply.val0 != 0)
@@ -265,10 +310,11 @@ impl<T: CosmTransport> Pal for CosmPalAdapter<T> {
     ) -> Result<ResourceRef, ObjectCheckResult> {
         let frame = self.next_frame(
             CosmOp::ObjectOpen,
-            namespace_hash,
-            subject.task.slot,
-            subject.task.generation,
-            mode as u64,
+            CosmCallPayload::ObjectOpen {
+                namespace_hash,
+                subject,
+                mode,
+            },
         );
         match self.transport.invoke(frame) {
             Ok(reply) if reply.status == STATUS_SUCCESS => Ok(ResourceRef {
@@ -281,11 +327,11 @@ impl<T: CosmTransport> Pal for CosmPalAdapter<T> {
 
     fn object_check(
         &self,
-        _namespace_hash: u64,
-        _subject: SubjectRef,
-        _mode: ObjectOpenMode,
+        namespace_hash: u64,
+        subject: SubjectRef,
+        mode: ObjectOpenMode,
     ) -> ObjectCheckResult {
-        ObjectCheckResult::Denied
+        self.transport.object_check(namespace_hash, subject, mode)
     }
 
     fn io_submit(
@@ -298,30 +344,26 @@ impl<T: CosmTransport> Pal for CosmPalAdapter<T> {
     ) -> Result<(), NtStatus> {
         let frame = self.next_frame(
             CosmOp::IoSubmit,
-            key.seq,
-            target.slot,
-            offset,
-            len | ((is_write as u64) << 63),
+            CosmCallPayload::IoSubmit {
+                key,
+                target,
+                offset,
+                len,
+                is_write,
+            },
         );
-        let _ = key;
         self.invoke(frame)?;
         Ok(())
     }
 
     fn io_cancel(&mut self, key: RequestKey) -> Result<bool, NtStatus> {
-        let frame = self.next_frame(
-            CosmOp::IoCancel,
-            key.seq,
-            key.boot_epoch,
-            key.domain_epoch,
-            0,
-        );
+        let frame = self.next_frame(CosmOp::IoCancel, CosmCallPayload::IoCancel { key });
         let reply = self.invoke(frame)?;
         Ok(reply.val0 != 0)
     }
 
-    fn io_query(&self, _key: RequestKey) -> Option<Completion> {
-        None
+    fn io_query(&self, key: RequestKey) -> Option<Completion> {
+        self.transport.io_query(key)
     }
 
     fn store_commit(
@@ -332,10 +374,11 @@ impl<T: CosmTransport> Pal for CosmPalAdapter<T> {
     ) -> Result<StoreCommitResult, NtStatus> {
         let frame = self.next_frame(
             CosmOp::StoreCommit,
-            key.seq,
-            data_id,
-            expected_gen,
-            key.boot_epoch,
+            CosmCallPayload::StoreCommit {
+                key,
+                data_id,
+                expected_gen,
+            },
         );
         let reply = self.invoke(frame)?;
         Ok(StoreCommitResult {
@@ -345,7 +388,10 @@ impl<T: CosmTransport> Pal for CosmPalAdapter<T> {
     }
 
     fn revoke_barrier(&mut self, authority_epoch: u64) -> Result<(), NtStatus> {
-        let frame = self.next_frame(CosmOp::RevokeBarrier, authority_epoch, 0, 0, 0);
+        let frame = self.next_frame(
+            CosmOp::RevokeBarrier,
+            CosmCallPayload::RevokeBarrier { authority_epoch },
+        );
         self.invoke(frame)?;
         Ok(())
     }
@@ -358,10 +404,7 @@ impl<T: CosmTransport> Pal for CosmPalAdapter<T> {
     ) -> Result<u64, NtStatus> {
         let frame = self.next_frame(
             CosmOp::AuditEmit,
-            key.seq,
-            kind as u64,
-            status as u64,
-            key.boot_epoch,
+            CosmCallPayload::AuditEmit { key, kind, status },
         );
         let reply = self.invoke(frame)?;
         Ok(reply.val0)
@@ -375,8 +418,10 @@ impl<T: CosmTransport> Pal for CosmPalAdapter<T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CosmCallFrame, CosmCallReply, CosmOp, CosmPalAdapter, CosmTransport, Pal, RequestKey,
-        ResourceRef, SubjectRef, UnconnectedCosmTransport, UserRange,
+        AuditEventKind, Completion, CosmCallFrame, CosmCallPayload, CosmCallReply, CosmOp,
+        CosmPalAdapter, CosmTransport, ObjectCheckResult, ObjectOpenMode, Pal, RequestKey,
+        ResourceRef, SubjectRef, UnconnectedCosmTransport, UserRange, VmProtection,
+        COSM_CALL_FRAME_VERSION,
     };
     use alloc::vec::Vec;
     use rustnt_abi::{NtStatus, STATUS_NOT_IMPLEMENTED, STATUS_SUCCESS};
@@ -385,6 +430,8 @@ mod tests {
         frames: Vec<CosmCallFrame>,
         reply: CosmCallReply,
         epoch: u64,
+        check_result: ObjectCheckResult,
+        completion: Option<Completion>,
     }
 
     impl MockTransport {
@@ -397,6 +444,8 @@ mod tests {
                     val1: 7,
                 },
                 epoch: 9,
+                check_result: ObjectCheckResult::Denied,
+                completion: None,
             }
         }
     }
@@ -409,31 +458,57 @@ mod tests {
         fn authority_epoch(&self) -> u64 {
             self.epoch
         }
+        fn object_check(
+            &self,
+            _namespace_hash: u64,
+            _subject: SubjectRef,
+            _mode: ObjectOpenMode,
+        ) -> ObjectCheckResult {
+            self.check_result
+        }
+        fn io_query(&self, key: RequestKey) -> Option<Completion> {
+            self.completion.filter(|c| c.key == key)
+        }
     }
 
     #[test]
     fn unconnected_transport_never_fakes_success() {
         let mut transport = UnconnectedCosmTransport;
         let frame = CosmCallFrame {
+            version: COSM_CALL_FRAME_VERSION,
             op: CosmOp::DomainCreate,
             boot_epoch: 1,
             domain_epoch: 2,
             seq: 1,
-            arg0: 0,
-            arg1: 0,
-            arg2: 0,
-            arg3: 0,
+            payload: CosmCallPayload::DomainCreate { quota_pages: 16 },
         };
         assert_eq!(transport.invoke(frame), Err(STATUS_NOT_IMPLEMENTED));
         assert_eq!(transport.authority_epoch(), 0);
 
         let mut adapter = CosmPalAdapter::new(UnconnectedCosmTransport, 1, 2);
+        let subject = SubjectRef {
+            task: ResourceRef {
+                slot: 1,
+                generation: 1,
+            },
+            exec_epoch: 1,
+        };
+        let key = RequestKey {
+            boot_epoch: 1,
+            domain_epoch: 2,
+            seq: 3,
+        };
         assert_eq!(adapter.current_authority_epoch(), 0);
         assert_eq!(adapter.domain_create(16), Err(STATUS_NOT_IMPLEMENTED));
+        assert_eq!(
+            adapter.object_check(123, subject, ObjectOpenMode::Read),
+            ObjectCheckResult::Denied
+        );
+        assert_eq!(adapter.io_query(key), None);
     }
 
     #[test]
-    fn adapter_encodes_domain_vm_and_revoke_frames() {
+    fn adapter_preserves_all_arguments_without_loss() {
         let mut adapter = CosmPalAdapter::new(MockTransport::new(), 11, 22);
         let domain = adapter.domain_create(64).unwrap();
         assert_eq!(
@@ -443,41 +518,110 @@ mod tests {
                 generation: 7
             }
         );
+
+        let range = UserRange {
+            addr: 0x0000_0001_0000_1000,
+            len: 0x0000_0000_0000_3000,
+        };
+        adapter.vm_reserve(domain, range).unwrap();
         adapter
-            .vm_reserve(
-                domain,
-                UserRange {
-                    addr: 0x1000,
-                    len: 0x2000,
-                },
-            )
+            .vm_map(domain, range, VmProtection::ExecuteRead)
             .unwrap();
-        adapter.revoke_barrier(33).unwrap();
+        adapter
+            .vm_protect(domain, range, VmProtection::ReadWrite)
+            .unwrap();
+        adapter.vm_unmap(domain, range).unwrap();
 
-        assert_eq!(adapter.transport.frames.len(), 3);
-        assert_eq!(adapter.transport.frames[0].op, CosmOp::DomainCreate);
-        assert_eq!(adapter.transport.frames[0].boot_epoch, 11);
-        assert_eq!(adapter.transport.frames[0].domain_epoch, 22);
-        assert_eq!(adapter.transport.frames[0].seq, 1);
-        assert_eq!(adapter.transport.frames[0].arg0, 64);
+        let subject = SubjectRef {
+            task: ResourceRef {
+                slot: 5,
+                generation: 99,
+            },
+            exec_epoch: 0xDEAD_BEEF,
+        };
+        adapter
+            .object_open(0x1234_5678, subject, ObjectOpenMode::ReadWrite)
+            .unwrap();
 
-        assert_eq!(adapter.transport.frames[1].op, CosmOp::VmReserve);
-        assert_eq!(adapter.transport.frames[1].seq, 2);
-        assert_eq!(adapter.transport.frames[1].arg0, 42);
-        assert_eq!(adapter.transport.frames[1].arg1, 7);
-        assert_eq!(adapter.transport.frames[1].arg2, 0x1000);
-        assert_eq!(adapter.transport.frames[1].arg3, 0x2000);
+        let key = RequestKey {
+            boot_epoch: 11,
+            domain_epoch: 22,
+            seq: 777,
+        };
+        let target = ResourceRef {
+            slot: 8,
+            generation: 0xABCD_0001,
+        };
+        adapter.io_submit(key, target, 4096, u64::MAX, true).unwrap();
+        adapter
+            .audit_emit(key, AuditEventKind::StoreCommit, STATUS_SUCCESS)
+            .unwrap();
 
-        assert_eq!(adapter.transport.frames[2].op, CosmOp::RevokeBarrier);
-        assert_eq!(adapter.transport.frames[2].seq, 3);
-        assert_eq!(adapter.transport.frames[2].arg0, 33);
+        assert_eq!(adapter.transport.frames.len(), 8);
+        assert!(adapter
+            .transport
+            .frames
+            .iter()
+            .all(|f| f.version == COSM_CALL_FRAME_VERSION));
+        assert_eq!(
+            adapter.transport.frames[2].payload,
+            CosmCallPayload::VmMap {
+                domain,
+                range,
+                prot: VmProtection::ExecuteRead,
+            }
+        );
+        assert_eq!(
+            adapter.transport.frames[3].payload,
+            CosmCallPayload::VmProtect {
+                domain,
+                range,
+                prot: VmProtection::ReadWrite,
+            }
+        );
+        assert_eq!(
+            adapter.transport.frames[5].payload,
+            CosmCallPayload::ObjectOpen {
+                namespace_hash: 0x1234_5678,
+                subject,
+                mode: ObjectOpenMode::ReadWrite,
+            }
+        );
+        assert_eq!(
+            adapter.transport.frames[6].payload,
+            CosmCallPayload::IoSubmit {
+                key,
+                target,
+                offset: 4096,
+                len: u64::MAX,
+                is_write: true,
+            }
+        );
         assert_eq!(adapter.current_authority_epoch(), 9);
     }
 
     #[test]
-    fn adapter_object_check_fails_closed() {
-        use super::{ObjectCheckResult, ObjectOpenMode, VmProtection};
-        let adapter = CosmPalAdapter::new(MockTransport::new(), 1, 2);
+    fn adapter_forwards_object_check_and_io_query_with_key_match() {
+        let key = RequestKey {
+            boot_epoch: 1,
+            domain_epoch: 2,
+            seq: 3,
+        };
+        let stale_key = RequestKey {
+            boot_epoch: 1,
+            domain_epoch: 2,
+            seq: 4,
+        };
+        let comp = Completion {
+            key,
+            status: STATUS_SUCCESS,
+            information: 128,
+        };
+        let mut transport = MockTransport::new();
+        transport.check_result = ObjectCheckResult::Allowed;
+        transport.completion = Some(comp);
+        let adapter = CosmPalAdapter::new(transport, 1, 2);
+
         let subject = SubjectRef {
             task: ResourceRef {
                 slot: 1,
@@ -485,20 +629,11 @@ mod tests {
             },
             exec_epoch: 1,
         };
-        // object_check takes &self and must fail closed.
         assert_eq!(
             adapter.object_check(123, subject, ObjectOpenMode::Read),
-            ObjectCheckResult::Denied
+            ObjectCheckResult::Allowed
         );
-        // io_query must never fake a completion.
-        assert_eq!(
-            adapter.io_query(RequestKey {
-                boot_epoch: 1,
-                domain_epoch: 2,
-                seq: 3,
-            }),
-            None
-        );
-        let _ = VmProtection::ReadOnly;
+        assert_eq!(adapter.io_query(key), Some(comp));
+        assert_eq!(adapter.io_query(stale_key), None);
     }
 }

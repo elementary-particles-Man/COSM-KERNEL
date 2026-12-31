@@ -28,10 +28,14 @@ OVMF (open-source EDK2)  ->  BOOTX64.EFI (rustnt/uefi_runner, Rust, no_std)
   loads our own `\EFI\RustNT\kernel32.dll` and `\EFI\RustNT\hello_win.exe`
   through UEFI SimpleFileSystem, runs them via `pe-runtime`, captures
   `ExitProcess` back into the kernel context, and continues into the canonical
-  kernel runtime. Verified by `COSM-KERNEL/scripts/test-rustnt-win-console.sh`
-  (12 cases: disk output, swap, missing, corrupt, WinPE CUI probe, unresolved
+  kernel runtime. When any of `manifest.json`, `signature.ed25519`, or
+  `verify.key` is present under `\EFI\RustNT\`, all three are required and
+  verified before mapping/execution via `COSM-KERNEL/src/rustnt_pkg.rs`
+  (zero-heap `no_std` `cosm-app/1` parser + `ed25519-dalek` `serial` backend +
+  SHA-256). Verified by `COSM-KERNEL/scripts/test-rustnt-win-console.sh`
+  (16 cases: disk output, swap, missing, corrupt, WinPE CUI probe, unresolved
   import, DLL swap, missing DLL, corrupt DLL, WinPE GUI probe, missing user32,
-  corrupt user32).
+  corrupt user32, signed OK, tampered PE, bad signature, missing signature).
 - Own clean-room DLLs: `rustnt/crates/loader/tests/fixtures/own_kernel32.c`,
   `own_user32.c`, and `own_gdi32.c` build `kernel32.dll` (plus the
   `kernel32_alt.dll` banner variant), `user32.dll`, and `gdi32.dll` via
@@ -84,10 +88,13 @@ OVMF (open-source EDK2)  ->  BOOTX64.EFI (rustnt/uefi_runner, Rust, no_std)
 ## 3. System calls — COSM kernel
 
 - `rustnt/crates/syscall` and `rustnt/crates/pal` (`CosmPalAdapter<T>`,
-  `CosmOp` mapping in `docs/COSM_PAL_MAPPING.md`) route system calls
-  through the COSM kernel. `MockPal` is the deterministic pre-hardware
-  backend; `TUFF-Call` wire opcodes remain unconfirmed (see COSM_PAL_MAPPING
-  OPEN items) and are not asserted here.
+  `CosmCallFrame` / `CosmCallPayload` version `1`, `CosmOp` mapping in
+  `docs/COSM_PAL_MAPPING.md`) route system calls through the COSM kernel
+  without dropping `range.len`, `VmProtection`, `subject.exec_epoch`,
+  `target.generation`, or `RequestKey` fields; `object_check` and `io_query`
+  forward to the transport and default fail-closed. `MockPal` is the
+  deterministic pre-hardware backend; `TUFF-Call` wire opcodes remain
+  unconfirmed (see COSM_PAL_MAPPING OPEN items) and are not asserted here.
 
 ## 4. Application build / sign / install / update / distribution
 
@@ -122,6 +129,6 @@ OVMF (open-source EDK2)  ->  BOOTX64.EFI (rustnt/uefi_runner, Rust, no_std)
 bash rustnt/scripts/run-win-test-env.sh   # workspace tests + PE runner + UEFI suite
 bash rustnt/uefi_runner/run_uefi_tests.sh  # 9 OVMF cases (real FAT32 ESP disk PE)
 bash rustnt/pe_runner/run_tests.sh         # 8 long-mode PE runner modes
-bash COSM-KERNEL/scripts/test-rustnt-win-console.sh  # COSM-KERNEL body hosts disk PE + GUI (12 cases)
+bash COSM-KERNEL/scripts/test-rustnt-win-console.sh  # COSM-KERNEL body hosts disk PE + GUI + signed pkg (16 cases)
 bash rustnt/scripts/test-cosm-app.sh      # 25 app build/sign/install/update/distribution checks
 ```
