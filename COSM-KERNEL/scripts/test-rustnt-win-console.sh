@@ -25,6 +25,8 @@ printf 'NOT-A-VALID-PE' > "${CORRUPT}"
 PASS_COUNT=0
 run_case() {
   local name="$1" payload="$2" expect_sub="$3" forbid_sub="$4"
+  shift 4
+  local extra=("$@")
   local esp="${TMP_DIR}/esp-${name}"
   local vars="${TMP_DIR}/vars-${name}.fd"
   local ser="${TMP_DIR}/serial-${name}.txt"
@@ -51,6 +53,14 @@ run_case() {
     echo "FAIL: ${name} contains forbidden '${forbid_sub}'" >&2
     exit 1
   fi
+  local extra_sub
+  for extra_sub in "${extra[@]}"; do
+    if [[ "${out}" != *"${extra_sub}"* ]]; then
+      echo "FAIL: ${name} missing extra marker '${extra_sub}'" >&2
+      echo "serial: ${out}" >&2
+      exit 1
+    fi
+  done
   echo "PASS: ${name} (${expect_sub})"
   PASS_COUNT=$((PASS_COUNT + 1))
 }
@@ -60,5 +70,23 @@ run_case disk_hello "${FIXTURES}/disk_hello.exe" "HELLO RUSTNT DISK" "HELLO RUST
 run_case disk_swap "${FIXTURES}/hello_win.exe" "HELLO RUSTNT WIN" "HELLO RUSTNT DISK"
 run_case missing NONE "WIN_CONSOLE_FAIL OpenFile" "WIN_CONSOLE_PASS"
 run_case corrupt "${CORRUPT}" "WIN_CONSOLE_FAIL BadPeHeader" "WIN_CONSOLE_PASS"
+run_case winpe_cui "${FIXTURES}/winpe_cui.exe" "WIN_CONSOLE_PASS ret=42" "WIN_CONSOLE_FAIL" \
+  "WINPE CUI START" \
+  "cmdline=winpe_cui.exe --cosm" \
+  "env.COSM=sovereign" \
+  "env.RUSTNT=winpe" \
+  "env.MISSING.len=0 err=203" \
+  "last_error=77" \
+  "pid=4 tid=1 filetype=2" \
+  "tick_delta=250" \
+  "heap_sum=94 free=1" \
+  "vm_sum=255 free=1" \
+  "kernel32=0x7ffe00000000" \
+  "proc.WriteFile=0x" \
+  "nonnull=1" \
+  "proc.missing=0x0 err=127" \
+  "cmdline_match=1" \
+  "WINPE CUI OK"
+run_case winpe_unknown "${FIXTURES}/winpe_unknown.exe" "WIN_CONSOLE_FAIL UnresolvedImport" "WIN_CONSOLE_PASS"
 
 echo "PASS: ${PASS_COUNT} COSM-KERNEL RustNT Win console cases verified."

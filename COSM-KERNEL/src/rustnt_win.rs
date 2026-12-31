@@ -1,12 +1,11 @@
 //! RustNT Windows console stage hosted inside the COSM-KERNEL body.
 //!
-//! Loads `\EFI\RustNT\hello_win.exe` from the boot volume through the UEFI
-//! SimpleFileSystem protocol, maps it with the shared clean-room
-//! `pe-runtime` loader, resolves the minimal kernel32 surface to COSM-KERNEL
-//! stubs, and executes the PE32+ entry point. No Microsoft loader or OS DLL
-//! is used.
+//! Loads a Windows PE32+ console payload from the boot volume through the UEFI
+//! SimpleFileSystem protocol, maps it with the shared clean-room `pe-runtime`
+//! loader, resolves the minimal kernel32 surface to COSM-KERNEL stubs, and
+//! executes the PE32+ entry point. No Microsoft loader or OS DLL is used.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use pe_runtime::{load_pe, LoadError, IMAGE_CAP, IMAGE_PAGES};
 use uefi::prelude::*;
 use uefi::proto::media::file::{File, FileAttribute, FileMode};
@@ -16,10 +15,42 @@ const STD_OUTPUT_HANDLE: i32 = -11;
 const STD_ERROR_HANDLE: i32 = -12;
 const STD_OUTPUT_TOKEN: u64 = 0x1001;
 const STD_ERROR_TOKEN: u64 = 0x1002;
+const PROCESS_HEAP_TOKEN: u64 = 0x2001;
+const KERNEL32_MODULE_BASE: u64 = 0x7FFE_0000_0000;
+const MAIN_MODULE_BASE: u64 = 0x0000_0140_0000_0000;
 const EXPECTED_EXIT_CODE: u64 = 42;
 
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
+const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+const FILE_TYPE_CHAR: u32 = 2;
+const FILE_TYPE_UNKNOWN: u32 = 0;
+const MEM_RELEASE: u32 = 0x0000_8000;
+const PAGE_SIZE: usize = 4096;
+const HEAP_CAP: usize = 64 * 1024;
+const VM_CAP: usize = 64 * 1024;
+
+const CMDLINE: &[u8] = b"winpe_cui.exe --cosm\0";
+const ENV_COSM: &[u8] = b"COSM";
+const ENV_RUSTNT: &[u8] = b"RUSTNT";
+const ENV_COSM_VALUE: &[u8] = b"sovereign";
+const ENV_RUSTNT_VALUE: &[u8] = b"winpe";
+
 static LAST_ERROR: AtomicU32 = AtomicU32::new(0);
+static TICK_MS: AtomicU64 = AtomicU64::new(1000);
+static HEAP_OFF: AtomicUsize = AtomicUsize::new(0);
+static VM_OFF: AtomicUsize = AtomicUsize::new(0);
 static mut PE_FILE_BUF: [u8; IMAGE_CAP] = [0; IMAGE_CAP];
+
+#[repr(align(16))]
+struct AlignedHeap([u8; HEAP_CAP]);
+static mut HEAP_BUF: AlignedHeap = AlignedHeap([0; HEAP_CAP]);
+
+#[repr(align(4096))]
+struct AlignedVm([u8; VM_CAP]);
+static mut VM_BUF: AlignedVm = AlignedVm([0; VM_CAP]);
 
 #[repr(C)]
 struct SavedContext {
@@ -101,6 +132,35 @@ fn write_serial_bytes(bytes: &[u8]) {
     }
 }
 
+fn cstr_bytes<'a>(ptr: *const u8, max: usize) -> Option<&'a [u8]> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < max {
+        let b = unsafe { *ptr.add(len) };
+        if b == 0 {
+            return Some(unsafe { core::slice::from_raw_parts(ptr, len) });
+        }
+        len += 1;
+    }
+    None
+}
+
+fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
+    pe_runtime::ascii_eq_ignore_case(a, b)
+}
+
+fn env_lookup(name: &[u8]) -> Option<&'static [u8]> {
+    if ascii_eq_ignore_case(name, ENV_COSM) {
+        Some(ENV_COSM_VALUE)
+    } else if ascii_eq_ignore_case(name, ENV_RUSTNT) {
+        Some(ENV_RUSTNT_VALUE)
+    } else {
+        None
+    }
+}
+
 #[no_mangle]
 pub extern "win64" fn k32_set_last_error(code: u32) {
     LAST_ERROR.store(code, Ordering::SeqCst);
@@ -117,6 +177,15 @@ pub extern "win64" fn k32_get_std_handle(which: i32) -> u64 {
         STD_OUTPUT_HANDLE => STD_OUTPUT_TOKEN,
         STD_ERROR_HANDLE => STD_ERROR_TOKEN,
         _ => u64::MAX,
+    }
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_get_file_type(handle: u64) -> u32 {
+    if handle == STD_OUTPUT_TOKEN || handle == STD_ERROR_TOKEN {
+        FILE_TYPE_CHAR
+    } else {
+        FILE_TYPE_UNKNOWN
     }
 }
 
@@ -140,6 +209,205 @@ pub extern "win64" fn k32_write_file(
             unsafe { *written = 0 };
         }
         0
+    }
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_write_console_a(
+    handle: u64,
+    buf: *const u8,
+    num_chars: u32,
+    written: *mut u32,
+    _reserved: *mut u8,
+) -> i32 {
+    k32_write_file(handle, buf, num_chars, written, core::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_get_command_line_a() -> *mut u8 {
+    CMDLINE.as_ptr() as *mut u8
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_get_environment_variable_a(
+    name: *const u8,
+    buf: *mut u8,
+    size: u32,
+) -> u32 {
+    let name_bytes = match cstr_bytes(name, 128) {
+        Some(v) => v,
+        None => {
+            LAST_ERROR.store(ERROR_INVALID_PARAMETER, Ordering::SeqCst);
+            return 0;
+        }
+    };
+    let value = match env_lookup(name_bytes) {
+        Some(v) => v,
+        None => {
+            LAST_ERROR.store(ERROR_ENVVAR_NOT_FOUND, Ordering::SeqCst);
+            return 0;
+        }
+    };
+    let needed = (value.len() + 1) as u32;
+    if buf.is_null() || size == 0 {
+        return needed;
+    }
+    if size < needed {
+        LAST_ERROR.store(ERROR_INSUFFICIENT_BUFFER, Ordering::SeqCst);
+        return needed;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(value.as_ptr(), buf, value.len());
+        *buf.add(value.len()) = 0;
+    }
+    value.len() as u32
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_get_current_process_id() -> u32 {
+    4
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_get_current_thread_id() -> u32 {
+    1
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_get_tick_count() -> u32 {
+    (TICK_MS.load(Ordering::SeqCst) & 0xFFFF_FFFF) as u32
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_sleep(ms: u32) {
+    TICK_MS.fetch_add(ms as u64, Ordering::SeqCst);
+    // Deterministic virtual clock: a short spin models scheduling latency
+    // without depending on hardware timer calibration.
+    for _ in 0..10_000 {
+        core::hint::spin_loop();
+    }
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_get_process_heap() -> u64 {
+    PROCESS_HEAP_TOKEN
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_heap_alloc(_heap: u64, _flags: u32, bytes: u64) -> *mut u8 {
+    if bytes == 0 || bytes > HEAP_CAP as u64 {
+        LAST_ERROR.store(ERROR_NOT_ENOUGH_MEMORY, Ordering::SeqCst);
+        return core::ptr::null_mut();
+    }
+    let size = (bytes as usize + 15) & !15;
+    let mut off = HEAP_OFF.load(Ordering::SeqCst);
+    loop {
+        if off + size > HEAP_CAP {
+            LAST_ERROR.store(ERROR_NOT_ENOUGH_MEMORY, Ordering::SeqCst);
+            return core::ptr::null_mut();
+        }
+        match HEAP_OFF.compare_exchange(off, off + size, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(v) => off = v,
+        }
+    }
+    let base = core::ptr::addr_of_mut!(HEAP_BUF) as *mut u8;
+    let ptr = unsafe { base.add(off) };
+    unsafe { core::ptr::write_bytes(ptr, 0, size) };
+    ptr
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_heap_free(_heap: u64, _flags: u32, _mem: *mut u8) -> i32 {
+    1
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_virtual_alloc(
+    _addr: *mut u8,
+    size: u64,
+    _alloc_type: u32,
+    _protect: u32,
+) -> *mut u8 {
+    if size == 0 {
+        LAST_ERROR.store(ERROR_INVALID_PARAMETER, Ordering::SeqCst);
+        return core::ptr::null_mut();
+    }
+    let pages = match (size as usize).checked_add(PAGE_SIZE - 1) {
+        Some(v) => v / PAGE_SIZE,
+        None => {
+            LAST_ERROR.store(ERROR_NOT_ENOUGH_MEMORY, Ordering::SeqCst);
+            return core::ptr::null_mut();
+        }
+    };
+    let bytes = pages * PAGE_SIZE;
+    if bytes > VM_CAP {
+        LAST_ERROR.store(ERROR_NOT_ENOUGH_MEMORY, Ordering::SeqCst);
+        return core::ptr::null_mut();
+    }
+    let mut off = VM_OFF.load(Ordering::SeqCst);
+    loop {
+        if off + bytes > VM_CAP {
+            LAST_ERROR.store(ERROR_NOT_ENOUGH_MEMORY, Ordering::SeqCst);
+            return core::ptr::null_mut();
+        }
+        match VM_OFF.compare_exchange(off, off + bytes, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(v) => off = v,
+        }
+    }
+    let base = core::ptr::addr_of_mut!(VM_BUF) as *mut u8;
+    let ptr = unsafe { base.add(off) };
+    unsafe { core::ptr::write_bytes(ptr, 0, bytes) };
+    ptr
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_virtual_free(addr: *mut u8, _size: u64, free_type: u32) -> i32 {
+    let base = core::ptr::addr_of_mut!(VM_BUF) as *mut u8 as usize;
+    let p = addr as usize;
+    if free_type == MEM_RELEASE && p >= base && p < base + VM_CAP {
+        1
+    } else {
+        LAST_ERROR.store(ERROR_INVALID_PARAMETER, Ordering::SeqCst);
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_get_module_handle_a(name: *const u8) -> u64 {
+    if name.is_null() {
+        return MAIN_MODULE_BASE;
+    }
+    match cstr_bytes(name, 128) {
+        Some(v) if ascii_eq_ignore_case(v, b"kernel32.dll") => KERNEL32_MODULE_BASE,
+        Some(v) if ascii_eq_ignore_case(v, b"winpe_cui.exe") => MAIN_MODULE_BASE,
+        _ => {
+            LAST_ERROR.store(ERROR_INVALID_PARAMETER, Ordering::SeqCst);
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "win64" fn k32_get_proc_address(module: u64, name: *const u8) -> *mut u8 {
+    if module != KERNEL32_MODULE_BASE {
+        LAST_ERROR.store(ERROR_INVALID_PARAMETER, Ordering::SeqCst);
+        return core::ptr::null_mut();
+    }
+    let name_bytes = match cstr_bytes(name, 128) {
+        Some(v) => v,
+        None => {
+            LAST_ERROR.store(ERROR_INVALID_PARAMETER, Ordering::SeqCst);
+            return core::ptr::null_mut();
+        }
+    };
+    match resolve_kernel32(b"kernel32.dll", name_bytes) {
+        Some(addr) => addr as *mut u8,
+        None => {
+            LAST_ERROR.store(ERROR_PROC_NOT_FOUND, Ordering::SeqCst);
+            core::ptr::null_mut()
+        }
     }
 }
 
@@ -169,7 +437,22 @@ fn resolve_kernel32(dll: &[u8], func: &[u8]) -> Option<u64> {
         b"SetLastError" => Some(k32_set_last_error as *const () as u64),
         b"GetLastError" => Some(k32_get_last_error as *const () as u64),
         b"GetStdHandle" => Some(k32_get_std_handle as *const () as u64),
+        b"GetFileType" => Some(k32_get_file_type as *const () as u64),
         b"WriteFile" => Some(k32_write_file as *const () as u64),
+        b"WriteConsoleA" => Some(k32_write_console_a as *const () as u64),
+        b"GetCommandLineA" => Some(k32_get_command_line_a as *const () as u64),
+        b"GetEnvironmentVariableA" => Some(k32_get_environment_variable_a as *const () as u64),
+        b"GetCurrentProcessId" => Some(k32_get_current_process_id as *const () as u64),
+        b"GetCurrentThreadId" => Some(k32_get_current_thread_id as *const () as u64),
+        b"GetTickCount" => Some(k32_get_tick_count as *const () as u64),
+        b"Sleep" => Some(k32_sleep as *const () as u64),
+        b"GetProcessHeap" => Some(k32_get_process_heap as *const () as u64),
+        b"HeapAlloc" => Some(k32_heap_alloc as *const () as u64),
+        b"HeapFree" => Some(k32_heap_free as *const () as u64),
+        b"VirtualAlloc" => Some(k32_virtual_alloc as *const () as u64),
+        b"VirtualFree" => Some(k32_virtual_free as *const () as u64),
+        b"GetModuleHandleA" => Some(k32_get_module_handle_a as *const () as u64),
+        b"GetProcAddress" => Some(k32_get_proc_address as *const () as u64),
         b"ExitProcess" => Some(k32_exit_process as *const () as u64),
         _ => None,
     }

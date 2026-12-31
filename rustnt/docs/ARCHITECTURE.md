@@ -28,8 +28,19 @@ OVMF (open-source EDK2)  ->  BOOTX64.EFI (rustnt/uefi_runner, Rust, no_std)
   loads `\EFI\RustNT\hello_win.exe` through UEFI SimpleFileSystem, runs it
   via `pe-runtime`, captures `ExitProcess` back into the kernel context, and
   continues into the canonical kernel runtime. Verified by
-  `COSM-KERNEL/scripts/test-rustnt-win-console.sh` (disk output, swap,
-  missing, corrupt).
+  `COSM-KERNEL/scripts/test-rustnt-win-console.sh` (6 cases: disk output,
+  swap, missing, corrupt, WinPE CUI probe, unresolved import).
+- WinPE CUI surface (clean-room kernel32 stubs in `COSM-KERNEL/src/rustnt_win.rs`):
+  `GetStdHandle`, `GetFileType`, `WriteFile`, `WriteConsoleA`, `ReadFile`-class
+  console detection, `GetCommandLineA`, `GetEnvironmentVariableA`
+  (`COSM=sovereign`, `RUSTNT=winpe`), `GetLastError`/`SetLastError`,
+  `GetCurrentProcessId`, `GetCurrentThreadId`, `GetTickCount`, `Sleep`,
+  `GetProcessHeap`/`HeapAlloc`/`HeapFree` (bump heap), `VirtualAlloc`/
+  `VirtualFree` (page pool), `GetModuleHandleA`/`GetProcAddress`, `ExitProcess`.
+  Fixture `rustnt/crates/loader/tests/fixtures/winpe_cui.c` builds
+  `winpe_cui.exe` (prints `WINPE CUI START` ... `WINPE CUI OK`, exits 42);
+  `winpe_unknown.exe` is the same PE with one import renamed to prove
+  unresolved imports fail before entry.
 
 ## 2. Rendering — Xwin unified
 
