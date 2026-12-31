@@ -305,6 +305,9 @@ pub fn find_export(image: &[u8], load_addr: u64, name: &[u8]) -> Option<u64> {
     if opt.checked_add(opt_size)? > image.len() {
         return None;
     }
+    if opt_size < 120 {
+        return None;
+    }
     if read_u16(image, opt)? != 0x20B {
         return None;
     }
@@ -335,7 +338,7 @@ pub fn find_export(image: &[u8], load_addr: u64, name: &[u8]) -> Option<u64> {
                 return None;
             }
             let func_rva = read_u32(image, addr_funcs.checked_add(ord.checked_mul(4)?)?)? as usize;
-            if func_rva == 0 {
+            if func_rva == 0 || func_rva >= image.len() {
                 return None;
             }
             if func_rva >= exp_rva && func_rva < exp_end {
@@ -384,6 +387,9 @@ pub fn load_pe(
     if size_of_image > image.len() || size_of_headers > image.len() {
         return Err(LoadError::ImageTooLarge);
     }
+    if size_of_image == 0 || entry_rva >= size_of_image {
+        return Err(LoadError::BadPeHeader);
+    }
 
     for b in image.iter_mut() {
         *b = 0;
@@ -394,13 +400,16 @@ pub fn load_pe(
 
     let sec_off = opt + opt_size;
     for i in 0..num_sections {
-        let s = match i.checked_mul(40).and_then(|d| sec_off.checked_add(d)) {
-            Some(v) => v,
-            None => break,
-        };
-        let va = read_u32(pe, s + 12).unwrap_or(0) as usize;
-        let raw_size = read_u32(pe, s + 16).unwrap_or(0) as usize;
-        let raw_ptr = read_u32(pe, s + 20).unwrap_or(0) as usize;
+        let s = i
+            .checked_mul(40)
+            .and_then(|d| sec_off.checked_add(d))
+            .ok_or(LoadError::BadPeHeader)?;
+        if s.checked_add(40).map_or(true, |end| end > pe.len()) {
+            return Err(LoadError::BadPeHeader);
+        }
+        let va = read_u32(pe, s + 12).ok_or(LoadError::BadPeHeader)? as usize;
+        let raw_size = read_u32(pe, s + 16).ok_or(LoadError::BadPeHeader)? as usize;
+        let raw_ptr = read_u32(pe, s + 20).ok_or(LoadError::BadPeHeader)? as usize;
         if va < image.len() && raw_ptr < pe.len() {
             let copy_len = raw_size.min(pe.len() - raw_ptr).min(image.len() - va);
             image[va..va + copy_len].copy_from_slice(&pe[raw_ptr..raw_ptr + copy_len]);
@@ -418,4 +427,129 @@ pub fn load_pe(
         size_of_headers,
         size_of_image,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_resolver(_dll: &[u8], _func: &[u8]) -> Option<u64> {
+        None
+    }
+
+    fn make_minimal_pe32_plus(size_of_image: u32, entry_rva: u32, num_dirs: u32) -> [u8; 0x400] {
+        let mut pe = [0u8; 0x400];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let fh = 0x84;
+        // 0 sections, SizeOfOptionalHeader = 0xF0
+        pe[fh + 2..fh + 4].copy_from_slice(&0u16.to_le_bytes());
+        pe[fh + 16..fh + 18].copy_from_slice(&0xF0u16.to_le_bytes());
+        let opt = fh + 20;
+        pe[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        pe[opt + 16..opt + 20].copy_from_slice(&entry_rva.to_le_bytes());
+        pe[opt + 24..opt + 32].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        pe[opt + 56..opt + 60].copy_from_slice(&size_of_image.to_le_bytes());
+        pe[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[opt + 108..opt + 112].copy_from_slice(&num_dirs.to_le_bytes());
+        pe
+    }
+
+    #[test]
+    fn rejects_invalid_headers_and_bounds() {
+        let mut image = [0u8; 0x1000];
+        assert_eq!(load_pe(b"NOT-A-PE", &mut image, 0x2000_0000, dummy_resolver), Err(LoadError::BadPeHeader));
+
+        let pe_zero = make_minimal_pe32_plus(0, 0x100, 0);
+        assert_eq!(load_pe(&pe_zero, &mut image, 0x2000_0000, dummy_resolver), Err(LoadError::BadPeHeader));
+
+        let pe_bad_entry = make_minimal_pe32_plus(0x1000, 0x1000, 0);
+        assert_eq!(load_pe(&pe_bad_entry, &mut image, 0x2000_0000, dummy_resolver), Err(LoadError::BadPeHeader));
+
+        let pe_too_big = make_minimal_pe32_plus(0x2000, 0x100, 0);
+        assert_eq!(load_pe(&pe_too_big, &mut image, 0x2000_0000, dummy_resolver), Err(LoadError::ImageTooLarge));
+
+        let mut pe_pe32 = make_minimal_pe32_plus(0x1000, 0x100, 0);
+        pe_pe32[0x98..0x9A].copy_from_slice(&0x10Bu16.to_le_bytes());
+        assert_eq!(load_pe(&pe_pe32, &mut image, 0x2000_0000, dummy_resolver), Err(LoadError::NotPe32Plus));
+    }
+
+    #[test]
+    fn rejects_truncated_section_header() {
+        let mut pe = make_minimal_pe32_plus(0x1000, 0x100, 0);
+        let fh = 0x84;
+        pe[fh + 2..fh + 4].copy_from_slice(&1u16.to_le_bytes());
+        let opt = fh + 20;
+        let sec_off = opt + 0xF0;
+        // Truncate right in the middle of the single 40-byte section header.
+        let mut image = [0u8; 0x1000];
+        assert_eq!(load_pe(&pe[..sec_off + 12], &mut image, 0x2000_0000, dummy_resolver), Err(LoadError::BadPeHeader));
+    }
+
+    #[test]
+    fn find_export_validates_bounds_and_forwarders() {
+        let mut pe = make_minimal_pe32_plus(0x1000, 0x200, 1);
+        let opt = 0x98;
+        pe[opt + 60..opt + 64].copy_from_slice(&0x380u32.to_le_bytes());
+        let exp_rva = 0x300usize;
+        let exp_size = 0x80usize;
+        pe[opt + 112..opt + 116].copy_from_slice(&(exp_rva as u32).to_le_bytes());
+        pe[opt + 116..opt + 120].copy_from_slice(&(exp_size as u32).to_le_bytes());
+        // Export directory at 0x300
+        pe[exp_rva + 20..exp_rva + 24].copy_from_slice(&1u32.to_le_bytes()); // NumberOfFunctions
+        pe[exp_rva + 24..exp_rva + 28].copy_from_slice(&1u32.to_le_bytes()); // NumberOfNames
+        pe[exp_rva + 28..exp_rva + 32].copy_from_slice(&0x330u32.to_le_bytes()); // AddressOfFunctions
+        pe[exp_rva + 32..exp_rva + 36].copy_from_slice(&0x334u32.to_le_bytes()); // AddressOfNames
+        pe[exp_rva + 36..exp_rva + 40].copy_from_slice(&0x338u32.to_le_bytes()); // AddressOfNameOrdinals
+        pe[0x334..0x338].copy_from_slice(&0x340u32.to_le_bytes());
+        pe[0x338..0x33A].copy_from_slice(&0u16.to_le_bytes());
+        pe[0x340..0x344].copy_from_slice(b"Foo\0");
+
+        let mut image = [0u8; 0x1000];
+        let base = 0x2000_0000u64;
+
+        // Valid export RVA inside image
+        pe[0x330..0x334].copy_from_slice(&0x400u32.to_le_bytes());
+        load_pe(&pe, &mut image, base, dummy_resolver).unwrap();
+        assert_eq!(find_export(&image, base, b"Foo"), Some(base + 0x400));
+
+        // Forwarder RVA inside export directory must be rejected
+        pe[0x330..0x334].copy_from_slice(&0x320u32.to_le_bytes());
+        load_pe(&pe, &mut image, base, dummy_resolver).unwrap();
+        assert_eq!(find_export(&image, base, b"Foo"), None);
+
+        // Out-of-bounds func_rva >= image.len() must be rejected
+        pe[0x330..0x334].copy_from_slice(&0x2000u32.to_le_bytes());
+        load_pe(&pe, &mut image, base, dummy_resolver).unwrap();
+        assert_eq!(find_export(&image, base, b"Foo"), None);
+    }
+
+    #[test]
+    fn load_pe_applies_dir64_relocation() {
+        let mut pe = make_minimal_pe32_plus(0x1000, 0x200, 6);
+        let opt = 0x98;
+        let reloc_rva = 0x300usize;
+        let reloc_size = 12usize;
+        pe[opt + 112 + 5 * 8..opt + 112 + 5 * 8 + 4].copy_from_slice(&(reloc_rva as u32).to_le_bytes());
+        pe[opt + 112 + 5 * 8 + 4..opt + 112 + 5 * 8 + 8].copy_from_slice(&(reloc_size as u32).to_le_bytes());
+        // Reloc block: page_rva = 0x200, block_size = 12, entry = (10 << 12) | 0x000
+        pe[reloc_rva..reloc_rva + 4].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[reloc_rva + 4..reloc_rva + 8].copy_from_slice(&(reloc_size as u32).to_le_bytes());
+        pe[reloc_rva + 8..reloc_rva + 10].copy_from_slice(&((10u16 << 12) | 0x000).to_le_bytes());
+
+        let mut image = [0u8; 0x1000];
+        let old_base = 0x1000_0000u64;
+        let new_base = 0x2000_0000u64;
+        // Patch a pointer at 0x200 (outside the optional header, inside copied headers).
+        pe[reloc_rva..reloc_rva + 4].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[0x200..0x208].copy_from_slice(&(old_base + 0x55).to_le_bytes());
+
+        // size_of_headers must cover target and reloc table so both are copied into `image`.
+        pe[opt + 60..opt + 64].copy_from_slice(&0x320u32.to_le_bytes());
+        load_pe(&pe, &mut image, new_base, dummy_resolver).unwrap();
+        let patched = u64::from_le_bytes(image[0x200..0x208].try_into().unwrap());
+        assert_eq!(patched, new_base + 0x55);
+    }
 }
