@@ -15,10 +15,21 @@ OVMF (open-source EDK2)  ->  BOOTX64.EFI (rustnt/uefi_runner, Rust, no_std)
   GetStdHandle / WriteFile / ExitProcess) is provided as stubs.
 - ESP payload loading: `uefi_runner` `win_disk` mode reads
   `EFI\RustNT\hello_win.exe` via the UEFI SimpleFileSystem protocol
-  (LocateProtocol@0x140, OpenVolume@+0x08, File.Open@+0x08,
-  Read@+0x18, GetSize@+0x38) and falls back to the embedded fixture
-  on any failure. The proven 5-mode OVMF suite boots a real FAT32
-  ESP image built with `mkfs.vfat` + `mmd`/`mcopy`.
+  (OpenVolume@+0x08, File.Open@+0x08 with the UEFI argument order
+  `(This, NewHandle, FileName, OpenMode, Attributes)`, Read@+0x20,
+  GetInfo@+0x40). There is **no embedded fallback** in disk modes:
+  missing or corrupt payloads fail (exit 91 / 125). The 9-case OVMF
+  suite boots a real FAT32 ESP image built with `mkfs.vfat` + `mmd`/`mcopy`,
+  including swap-changes-output and missing/corrupt rejection.
+- Shared loader: `rustnt/crates/pe_runtime` is the no_std clean-room PE32+
+  runtime used by both `uefi_runner` and COSM-KERNEL (mapping, relocations,
+  IAT binding, TLS callbacks).
+- COSM-KERNEL integration: with feature `rustnt-win-console`, the kernel body
+  loads `\EFI\RustNT\hello_win.exe` through UEFI SimpleFileSystem, runs it
+  via `pe-runtime`, captures `ExitProcess` back into the kernel context, and
+  continues into the canonical kernel runtime. Verified by
+  `COSM-KERNEL/scripts/test-rustnt-win-console.sh` (disk output, swap,
+  missing, corrupt).
 
 ## 2. Rendering — Xwin unified
 
@@ -46,6 +57,7 @@ OVMF (open-source EDK2)  ->  BOOTX64.EFI (rustnt/uefi_runner, Rust, no_std)
 
 ```bash
 bash rustnt/scripts/run-win-test-env.sh   # workspace tests + PE runner + UEFI suite
-bash rustnt/uefi_runner/run_uefi_tests.sh  # real FAT32 ESP under OVMF
+bash rustnt/uefi_runner/run_uefi_tests.sh  # 9 OVMF cases (real FAT32 ESP disk PE)
 bash rustnt/pe_runner/run_tests.sh         # 8 long-mode PE runner modes
+bash COSM-KERNEL/scripts/test-rustnt-win-console.sh  # COSM-KERNEL body hosts disk PE
 ```

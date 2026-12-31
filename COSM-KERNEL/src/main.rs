@@ -15,6 +15,8 @@ mod gdt;
 mod interrupts;
 mod kernel_runtime;
 mod kernel_security;
+#[cfg(feature = "rustnt-win-console")]
+mod rustnt_win;
 #[cfg(feature = "legacy-poc")]
 mod pci;
 mod task;
@@ -74,6 +76,14 @@ fn main(image_handle: Handle, system_table: SystemTable<Boot>) -> Status {
             unsafe {
                 core::arch::asm!("cli; hlt");
             }
+        }
+    }
+
+    #[cfg(feature = "rustnt-win-console")]
+    {
+        match rustnt_win::run_console(&system_table) {
+            Ok(ret) => serial_println!("COSM-RUSTNT: STAGE COMPLETE ret={}", ret),
+            Err(e) => serial_println!("COSM-RUSTNT: WIN_CONSOLE_FAIL {:?}", e),
         }
     }
 

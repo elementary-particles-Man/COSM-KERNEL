@@ -12,6 +12,7 @@ members = [
     "crates/cm",
     "crates/ipc",
     "crates/loader",
+    "crates/pe_runtime",
     "crates/syscall",
     "crates/recovery",
     "crates/xwin_bridge",

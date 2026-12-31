@@ -5,7 +5,8 @@ edition = "2021"
 
 [dependencies]
 log = "0.4"
-uefi = "0.24"
+uefi = { version = "0.24", features = ["alloc"] }
+pe-runtime = { path = "../rustnt/crates/pe_runtime" }
 x86_64 = "0.14"
 lazy_static = { version = "1.4", features = ["spin_no_std"] }
 spin = "0.9"
@@ -28,6 +29,7 @@ debug = false
 
 [features]
 default = []
+rustnt-win-console = []
 legacy-poc = []
 exception-probe = []
 storage-qemu-probe = []
