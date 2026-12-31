@@ -2252,6 +2252,8 @@ pub fn enter(boot_info: &BootInfo) -> ! {
     serial_println!("COSM-KERNEL: Asserting absolute control over CPU (GDT/IDT)...");
     gdt::init();
     interrupts::init_idt();
+    #[cfg(feature = "cpl3-probe")]
+    crate::cpl3_probe::run_probe();
     unsafe {
         let mut pics = interrupts::PICS.lock();
         pics.initialize();

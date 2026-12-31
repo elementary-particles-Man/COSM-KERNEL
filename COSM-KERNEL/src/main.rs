@@ -24,7 +24,9 @@ mod rustnt_xwin;
 #[cfg(feature = "legacy-poc")]
 mod pci;
 mod task;
-#[cfg(feature = "rustnt-win-console")]
+#[cfg(feature = "cpl3-probe")]
+mod cpl3_probe;
+#[cfg(any(feature = "rustnt-win-console", feature = "cpl3-probe"))]
 mod tuff_call;
 #[cfg(feature = "legacy-poc")]
 mod virtio_blk;

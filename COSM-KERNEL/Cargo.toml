@@ -31,6 +31,7 @@ debug = false
 [features]
 default = []
 rustnt-win-console = ["dep:ed25519-dalek"]
+cpl3-probe = []
 legacy-poc = []
 exception-probe = []
 storage-qemu-probe = []
