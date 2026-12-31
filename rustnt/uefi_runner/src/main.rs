@@ -521,12 +521,97 @@ fn draw_light_theme_gop_frame(system_table: *const u8) -> bool {
 
 static mut DISK_PE: [u8; IMAGE_CAP] = [0; IMAGE_CAP];
 
-// Load EFI\\RustNT\\hello_win.exe from the ESP via the UEFI SimpleFileSystem
-// protocol (open-source EDK2/OVMF only; no Microsoft loader or binaries).
-// BootServices: LocateProtocol@0x140. File protocol: OpenVolume@+0x08,
-// Open@+0x08, Read@+0x18, GetSize@+0x38. On any failure the caller falls
-// back to the embedded fixture (proven path in the 5-mode UEFI suite).
-fn load_disk_pe(system_table: *const u8) -> Option<&'static [u8]> {
+// Load EFI\\RustNT\\hello_win.exe from the boot ESP via the UEFI
+// SimpleFileSystem protocol (open-source EDK2/OVMF only; no Microsoft loader
+// or binaries). BootServices offsets: HandleProtocol@0x98,
+// LocateHandleBuffer@0x138, LocateProtocol@0x140. EFI_FILE_PROTOCOL offsets:
+// Open@+0x08, Close@+0x10, Read@+0x20, GetInfo@+0x40.
+fn try_read_sfs(sfs: *mut u8, path: &[u16]) -> Option<usize> {
+    if sfs.is_null() {
+        return None;
+    }
+    type OpenVolumeFn = unsafe extern "efiapi" fn(sfs: *mut u8, root: *mut *mut u8) -> usize;
+    // EFI_FILE_OPEN(This, NewHandle, FileName, OpenMode, Attributes)
+    type FileOpenFn = unsafe extern "efiapi" fn(
+        file: *mut u8,
+        handle: *mut *mut u8,
+        name: *const u16,
+        mode: u64,
+        attrs: u64,
+    ) -> usize;
+    type FileCloseFn = unsafe extern "efiapi" fn(file: *mut u8) -> usize;
+    type FileReadFn = unsafe extern "efiapi" fn(file: *mut u8, size: *mut usize, buf: *mut u8) -> usize;
+    type FileGetInfoFn =
+        unsafe extern "efiapi" fn(file: *mut u8, info_type: *const u8, info_size: *mut usize, info: *mut u8) -> usize;
+
+    let open_volume: OpenVolumeFn = unsafe { *(sfs.add(0x08) as *const OpenVolumeFn) };
+    let mut root: *mut u8 = core::ptr::null_mut();
+    if unsafe { open_volume(sfs, &mut root) } != 0 || root.is_null() {
+        return None;
+    }
+    let file_open: FileOpenFn = unsafe { *(root.add(0x08) as *const FileOpenFn) };
+    let mut file: *mut u8 = core::ptr::null_mut();
+    if unsafe { file_open(root, &mut file, path.as_ptr(), 1, 0) } != 0 || file.is_null() {
+        let close_root: FileCloseFn = unsafe { *(root.add(0x10) as *const FileCloseFn) };
+        let _ = unsafe { close_root(root) };
+        return None;
+    }
+
+    let mut result: Option<usize> = None;
+    let get_info: FileGetInfoFn = unsafe { *(file.add(0x40) as *const FileGetInfoFn) };
+    let info_guid: [u8; 16] = [
+        0x92, 0x6E, 0x57, 0x09, 0x3F, 0x6D, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72,
+        0x3B,
+    ];
+    let mut info = [0u8; 512];
+    let mut info_size: usize = info.len();
+    let info_status =
+        unsafe { get_info(file, info_guid.as_ptr(), &mut info_size, info.as_mut_ptr()) };
+    let mut total: usize = 0;
+    if info_status == 0 && info_size >= 16 {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&info[8..16]);
+        let file_size = u64::from_le_bytes(raw);
+        if file_size > 0 && file_size as usize <= IMAGE_CAP {
+            total = file_size as usize;
+        }
+    }
+    if total > 0 {
+        let read_fn: FileReadFn = unsafe { *(file.add(0x20) as *const FileReadFn) };
+        let mut to_read = total;
+        let buf_ptr = unsafe { DISK_PE.as_mut_ptr() };
+        if unsafe { read_fn(file, &mut to_read, buf_ptr) } == 0 && to_read > 0 {
+            result = Some(to_read);
+        }
+    }
+
+    let close_file: FileCloseFn = unsafe { *(file.add(0x10) as *const FileCloseFn) };
+    let _ = unsafe { close_file(file) };
+    let close_root: FileCloseFn = unsafe { *(root.add(0x10) as *const FileCloseFn) };
+    let _ = unsafe { close_root(root) };
+    result
+}
+
+fn try_read_sfs_paths(sfs: *mut u8) -> Option<usize> {
+    let path_plain: [u16; 25] = [
+        'E' as u16, 'F' as u16, 'I' as u16, '\\' as u16, 'R' as u16, 'u' as u16, 's' as u16,
+        't' as u16, 'N' as u16, 'T' as u16, '\\' as u16, 'h' as u16, 'e' as u16, 'l' as u16,
+        'l' as u16, 'o' as u16, '_' as u16, 'w' as u16, 'i' as u16, 'n' as u16, '.' as u16,
+        'e' as u16, 'x' as u16, 'e' as u16, 0,
+    ];
+    if let Some(n) = try_read_sfs(sfs, &path_plain) {
+        return Some(n);
+    }
+    let path_abs: [u16; 26] = [
+        '\\' as u16, 'E' as u16, 'F' as u16, 'I' as u16, '\\' as u16, 'R' as u16, 'u' as u16,
+        's' as u16, 't' as u16, 'N' as u16, 'T' as u16, '\\' as u16, 'h' as u16, 'e' as u16,
+        'l' as u16, 'l' as u16, 'o' as u16, '_' as u16, 'w' as u16, 'i' as u16, 'n' as u16,
+        '.' as u16, 'e' as u16, 'x' as u16, 'e' as u16, 0,
+    ];
+    try_read_sfs(sfs, &path_abs)
+}
+
+fn load_disk_pe(image_handle: *mut c_void, system_table: *const u8) -> Option<&'static [u8]> {
     if system_table.is_null() {
         return None;
     }
@@ -534,58 +619,104 @@ fn load_disk_pe(system_table: *const u8) -> Option<&'static [u8]> {
     if boot_services.is_null() {
         return None;
     }
+    type HandleProtocolFn =
+        unsafe extern "efiapi" fn(handle: *mut u8, protocol: *const u8, iface: *mut *mut u8) -> usize;
     type LocateProtocolFn =
         unsafe extern "efiapi" fn(guid: *const u8, registration: *mut u8, iface: *mut *mut u8) -> usize;
+    type LocateHandleBufferFn = unsafe extern "efiapi" fn(
+        search_type: usize,
+        protocol: *const u8,
+        search_key: *mut u8,
+        no_handles: *mut usize,
+        buffer: *mut *mut *mut u8,
+    ) -> usize;
+    type FreePoolFn = unsafe extern "efiapi" fn(buffer: *mut u8) -> usize;
+
+    let handle_protocol: HandleProtocolFn =
+        unsafe { *(boot_services.add(0x98) as *const HandleProtocolFn) };
+    let locate_handle_buffer: LocateHandleBufferFn =
+        unsafe { *(boot_services.add(0x138) as *const LocateHandleBufferFn) };
     let locate_protocol: LocateProtocolFn =
-        unsafe { *((boot_services.add(0x140)) as *const LocateProtocolFn) };
-    // SimpleFileSystem GUID 964e5b22-6459-11d2-8e39-00a0c969723b (UEFI 2.10 13.4)
-    let guid: [u8; 16] = [
+        unsafe { *(boot_services.add(0x140) as *const LocateProtocolFn) };
+    let free_pool: FreePoolFn = unsafe { *(boot_services.add(0x48) as *const FreePoolFn) };
+
+    // EFI_LOADED_IMAGE_PROTOCOL 5b1b31a1-9562-11d2-8e3f-00a0c969723b
+    let loaded_image_guid: [u8; 16] = [
+        0xA1, 0x31, 0x1B, 0x5B, 0x62, 0x95, 0xD2, 0x11, 0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72,
+        0x3B,
+    ];
+    // EFI_SIMPLE_FILE_SYSTEM_PROTOCOL 964e5b22-6459-11d2-8e39-00a0c969723b
+    let sfs_guid: [u8; 16] = [
         0x22, 0x5B, 0x4E, 0x96, 0x59, 0x64, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72,
         0x3B,
     ];
+
+    // Prefer the SimpleFileSystem attached to the boot device that loaded us.
     let mut sfs: *mut u8 = core::ptr::null_mut();
-    if unsafe { locate_protocol(guid.as_ptr(), core::ptr::null_mut(), &mut sfs) } != 0 || sfs.is_null() {
-        return None;
+    if !image_handle.is_null() {
+        let mut loaded_image: *mut u8 = core::ptr::null_mut();
+        if unsafe {
+            handle_protocol(
+                image_handle as *mut u8,
+                loaded_image_guid.as_ptr(),
+                &mut loaded_image,
+            )
+        } == 0
+            && !loaded_image.is_null()
+        {
+            let device_handle = unsafe { *(loaded_image.add(0x18) as *const *mut u8) };
+            if !device_handle.is_null() {
+                let _ = unsafe {
+                    handle_protocol(device_handle, sfs_guid.as_ptr(), &mut sfs)
+                };
+            }
+        }
     }
-    type OpenVolumeFn = unsafe extern "efiapi" fn(sfs: *mut u8, root: *mut *mut u8) -> usize;
-    let open_volume: OpenVolumeFn = unsafe { *(sfs.add(0x08) as *const OpenVolumeFn) };
-    let mut root: *mut u8 = core::ptr::null_mut();
-    if unsafe { open_volume(sfs, &mut root) } != 0 || root.is_null() {
-        return None;
+    if sfs.is_null() {
+        let _ = unsafe { locate_protocol(sfs_guid.as_ptr(), core::ptr::null_mut(), &mut sfs) };
     }
-    let path: [u16; 25] = [
-        'E' as u16, 'F' as u16, 'I' as u16, '\\' as u16, 'R' as u16, 'u' as u16, 's' as u16,
-        't' as u16, 'N' as u16, 'T' as u16, '\\' as u16, 'h' as u16, 'e' as u16, 'l' as u16,
-        'l' as u16, 'o' as u16, '_' as u16, 'w' as u16, 'i' as u16, 'n' as u16, '.' as u16,
-        'e' as u16, 'x' as u16, 'e' as u16, 0,
-    ];
-    type FileOpenFn =
-        unsafe extern "efiapi" fn(file: *mut u8, name: *const u16, mode: usize, size: *mut usize, handle: *mut *mut u8) -> usize;
-    let file_open: FileOpenFn = unsafe { *(root.add(0x08) as *const FileOpenFn) };
-    let mut fsize: usize = 0;
-    let mut file_handle: *mut u8 = core::ptr::null_mut();
-    if unsafe { file_open(root, path.as_ptr(), 1, &mut fsize, &mut file_handle) } != 0 || file_handle.is_null() {
-        return None;
+    if !sfs.is_null() {
+        if let Some(n) = try_read_sfs_paths(sfs) {
+            serial_print("DISK PE LOADED\n");
+            return Some(unsafe { &DISK_PE[..n] });
+        }
     }
-    type FileGetSizeFn = unsafe extern "efiapi" fn(file: *mut u8, size: *mut u64) -> usize;
-    let get_size: FileGetSizeFn = unsafe { *(file_handle.add(0x38) as *const FileGetSizeFn) };
-    let mut total: u64 = 0;
-    if unsafe { get_size(file_handle, &mut total) } != 0 || total == 0 || total as usize > IMAGE_CAP {
-        return None;
+
+    // Fallback: enumerate every SimpleFileSystem instance and try each one.
+    let mut count: usize = 0;
+    let mut handles: *mut *mut u8 = core::ptr::null_mut();
+    if unsafe {
+        locate_handle_buffer(
+            2,
+            sfs_guid.as_ptr(),
+            core::ptr::null_mut(),
+            &mut count,
+            &mut handles,
+        )
+    } == 0
+        && !handles.is_null()
+    {
+        let limit = count.min(32);
+        for i in 0..limit {
+            let handle = unsafe { *handles.add(i) };
+            let mut candidate: *mut u8 = core::ptr::null_mut();
+            if unsafe { handle_protocol(handle, sfs_guid.as_ptr(), &mut candidate) } == 0
+                && !candidate.is_null()
+            {
+                if let Some(n) = try_read_sfs_paths(candidate) {
+                    let _ = unsafe { free_pool(handles as *mut u8) };
+                    serial_print("DISK PE LOADED\n");
+                    return Some(unsafe { &DISK_PE[..n] });
+                }
+            }
+        }
+        let _ = unsafe { free_pool(handles as *mut u8) };
     }
-    type FileReadFn = unsafe extern "efiapi" fn(file: *mut u8, size: *mut usize, buf: *mut u8) -> usize;
-    let read_fn: FileReadFn = unsafe { *(file_handle.add(0x18) as *const FileReadFn) };
-    let mut to_read = total as usize;
-    let buf_ptr = unsafe { DISK_PE.as_mut_ptr() };
-    if unsafe { read_fn(file_handle, &mut to_read, buf_ptr) } != 0 {
-        return None;
-    }
-    serial_print("DISK PE LOADED\n");
-    Some(unsafe { &DISK_PE[..to_read] })
+    None
 }
 
 #[no_mangle]
-pub extern "efiapi" fn efi_main(_image_handle: *mut c_void, system_table: *mut c_void) -> usize {
+pub extern "efiapi" fn efi_main(image_handle: *mut c_void, system_table: *mut c_void) -> usize {
     serial_print("UEFI RustNT WinTest start\n");
     let mode_str = option_env!("UEFI_RUNNER_MODE").unwrap_or("win_con");
     if mode_str == "gop_gui" {
@@ -597,18 +728,25 @@ pub extern "efiapi" fn efi_main(_image_handle: *mut c_void, system_table: *mut c
             qemu_exit(0x3C);
         }
     }
-    let (pe, exit_base) = match mode_str {
-        "reloc" => (PE_RELOC, 0x15u8),
-        "tls_cb" => (PE_TLS, 0x14u8),
-        "iat" => (PE_IAT, 0x16u8),
-        "win_disk" => match load_disk_pe(system_table as *const u8) {
+    let is_disk_mode = mode_str == "win_disk"
+        || mode_str == "win_disk_swap"
+        || mode_str == "win_disk_missing"
+        || mode_str == "win_disk_corrupt";
+    let (pe, exit_base) = if is_disk_mode {
+        match load_disk_pe(image_handle, system_table as *const u8) {
             Some(disk_pe) => (disk_pe, 0x17u8),
             None => {
-                serial_print("DISK PE NOT FOUND, FALLBACK EMBEDDED\n");
-                (PE_WIN_CON, 0x17u8)
+                serial_print("DISK PE LOAD FAILED\n");
+                qemu_exit(0x2D);
             }
-        },
-        _ => (PE_WIN_CON, 0x17u8),
+        }
+    } else {
+        match mode_str {
+            "reloc" => (PE_RELOC, 0x15u8),
+            "tls_cb" => (PE_TLS, 0x14u8),
+            "iat" => (PE_IAT, 0x16u8),
+            _ => (PE_WIN_CON, 0x17u8),
+        }
     };
     EXIT_BASE.store(exit_base, Ordering::SeqCst);
 

@@ -4,15 +4,15 @@
 	.extern __imp_WriteFile
 _start:
 	subq $0x28, %rsp
-	movq $0xfffffffffffffff3, %rcx
-	call __imp_GetStdHandle
-	movq %rax, %rdi
-	leaq msg(%rip), %rsi
-	movq $18, %rdx
+	movq $0xfffffffffffffff5, %rcx
+	call *__imp_GetStdHandle(%rip)
+	movq %rax, %rcx
+	leaq msg(%rip), %rdx
+	movq $18, %r8
 	leaq written(%rip), %r9
-	movq $0, %r8
-	call __imp_WriteFile
+	call *__imp_WriteFile(%rip)
 	movq $42, %rax
+	addq $0x28, %rsp
 	ret
 	.data
 msg:	.ascii "HELLO RUSTNT DISK\n"
