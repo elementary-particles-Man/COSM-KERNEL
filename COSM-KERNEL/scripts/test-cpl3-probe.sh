@@ -34,9 +34,11 @@ timeout 12 qemu-system-x86_64 \
 OUT="$(tr '\r\n' '  ' < "${SER}" 2>/dev/null || true)"
 for marker in \
   "COSM-CPL3: PROBE START" \
-  "COSM-CPL3: USER FAULT kind=PageFault" \
-  "COSM-CPL3: SYSCALL_REPLY status=0 epoch=0xcafebabe12345678 faults=1" \
-  "COSM-CPL3: PROBE PASS syscall_ok=1 fault_contained=1 kernel_alive=1" \
+  "COSM-CPL3: DOMAIN1 SYSCALL_REPLY status=0 epoch=0xcafebabe12345678 faults=1" \
+  "COSM-CPL3: DOMAIN1 RECOVERED old_epoch=7 new_epoch=8" \
+  "COSM-CPL3: STALE_EPOCH_REJECTED status=-1073741790" \
+  "COSM-CPL3: DOMAIN2 SYSCALL_REPLY status=0 epoch=0xcafebabe12345678 faults=2" \
+  "COSM-CPL3: PROBE PASS syscall_ok=1 fault_contained=1 recovered=1 stale_rejected=1 domain2_ok=1 kernel_alive=1" \
   "COSM-KERNEL: OS Tick Active. Entering Async Executor loop."
 do
   if [[ "${OUT}" != *"${marker}"* ]]; then

@@ -51,6 +51,7 @@ static mut SAVED_KERNEL_CR3: u64 = 0;
 static mut SAVED_KERNEL_RSP: u64 = 0;
 static mut SAVED_KERNEL_RIP: u64 = 0;
 
+static CURRENT_DOMAIN_EPOCH: AtomicU64 = AtomicU64::new(PROBE_DOMAIN_EPOCH);
 static SYSCALL_OK: AtomicBool = AtomicBool::new(false);
 static FAULT_CONTAINED: AtomicBool = AtomicBool::new(false);
 static LAST_REPLY_STATUS: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -140,7 +141,7 @@ extern "sysv64" fn cpl3_syscall_handler(
     }
     let ctx = KernelCallContext {
         boot_epoch: PROBE_BOOT_EPOCH,
-        domain_epoch: PROBE_DOMAIN_EPOCH,
+        domain_epoch: CURRENT_DOMAIN_EPOCH.load(Ordering::SeqCst),
         authority_epoch: PROBE_AUTHORITY_EPOCH,
     };
     let written = dispatch_tuff_call(&ctx, &kreq[..rlen], &mut kreply);
@@ -216,41 +217,47 @@ unsafe fn enable_syscall_msrs() {
     write_msr(SFMASK_MSR, SFMASK_VALUE);
 }
 
-pub fn run_probe() {
-    serial_println!("COSM-CPL3: PROBE START");
+fn build_query_header(boot_epoch: u64, domain_epoch: u64, seq: u64) -> [u8; TUFF_CALL_HEADER_LEN] {
+    let mut hdr = [0u8; TUFF_CALL_HEADER_LEN];
+    hdr[0..4].copy_from_slice(&TUFF_CALL_MAGIC_LE.to_le_bytes());
+    hdr[4..6].copy_from_slice(&TUFF_CALL_VERSION.to_le_bytes());
+    hdr[6..8].copy_from_slice(&OP_QUERY_AUTHORITY_EPOCH.to_le_bytes());
+    hdr[8..12].copy_from_slice(&0u32.to_le_bytes());
+    hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+    hdr[16..24].copy_from_slice(&boot_epoch.to_le_bytes());
+    hdr[24..32].copy_from_slice(&domain_epoch.to_le_bytes());
+    hdr[32..40].copy_from_slice(&seq.to_le_bytes());
+    hdr
+}
 
-    unsafe {
-        let mut cur_cr3: u64;
-        asm!("mov {}, cr3", out(reg) cur_cr3, options(nomem, nostack, preserves_flags));
-        SAVED_KERNEL_CR3 = cur_cr3;
-        SYSCALL_KSTACK_TOP =
-            (core::ptr::addr_of!(SYSCALL_KSTACK) as u64 + KSTACK_SIZE as u64) & !0xFu64;
-        enable_syscall_msrs();
-    }
-
-    interrupts::set_user_fault_handler(Some(probe_user_fault_handler));
+fn run_single_domain(label: &str, domain_epoch: u64) -> Option<(i32, u64, bool)> {
+    CURRENT_DOMAIN_EPOCH.store(domain_epoch, Ordering::SeqCst);
+    SYSCALL_OK.store(false, Ordering::SeqCst);
+    FAULT_CONTAINED.store(false, Ordering::SeqCst);
+    LAST_REPLY_STATUS.store(u64::MAX, Ordering::SeqCst);
+    LAST_REPLY_EPOCH.store(0, Ordering::SeqCst);
 
     let (mut domain_as, code_pa, data_pa) = unsafe {
         let domain_as = match DomainAddressSpace::create_from_kernel_cr3() {
             Ok(d) => d,
             Err(e) => {
-                serial_println!("COSM-CPL3: PROBE FAIL domain_as={:?}", e);
-                return;
+                serial_println!("COSM-CPL3: {} FAIL domain_as={:?}", label, e);
+                return None;
             }
         };
         let mut fa = FRAME_ALLOCATOR.lock();
         let code_pa = match fa.allocate_frame() {
             Some(p) => p,
             None => {
-                serial_println!("COSM-CPL3: PROBE FAIL code_frame");
-                return;
+                serial_println!("COSM-CPL3: {} FAIL code_frame", label);
+                return None;
             }
         };
         let data_pa = match fa.allocate_frame() {
             Some(p) => p,
             None => {
-                serial_println!("COSM-CPL3: PROBE FAIL data_frame");
-                return;
+                serial_println!("COSM-CPL3: {} FAIL data_frame", label);
+                return None;
             }
         };
         drop(fa);
@@ -261,18 +268,8 @@ pub fn run_probe() {
             code_pa as *mut u8,
             USER_CODE.len(),
         );
-        // Write valid `TuffCallHeader` (OP_QUERY_AUTHORITY_EPOCH, payload_len=0) into user data page.
-        let req = (data_pa + 0x100) as *mut u8;
-        let mut hdr = [0u8; TUFF_CALL_HEADER_LEN];
-        hdr[0..4].copy_from_slice(&TUFF_CALL_MAGIC_LE.to_le_bytes());
-        hdr[4..6].copy_from_slice(&TUFF_CALL_VERSION.to_le_bytes());
-        hdr[6..8].copy_from_slice(&OP_QUERY_AUTHORITY_EPOCH.to_le_bytes());
-        hdr[8..12].copy_from_slice(&0u32.to_le_bytes());
-        hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
-        hdr[16..24].copy_from_slice(&PROBE_BOOT_EPOCH.to_le_bytes());
-        hdr[24..32].copy_from_slice(&PROBE_DOMAIN_EPOCH.to_le_bytes());
-        hdr[32..40].copy_from_slice(&1u64.to_le_bytes());
-        core::ptr::copy_nonoverlapping(hdr.as_ptr(), req, hdr.len());
+        let hdr = build_query_header(PROBE_BOOT_EPOCH, domain_epoch, 1);
+        core::ptr::copy_nonoverlapping(hdr.as_ptr(), (data_pa + 0x100) as *mut u8, hdr.len());
         (domain_as, code_pa, data_pa)
     };
 
@@ -281,17 +278,18 @@ pub fn run_probe() {
         {
             let pml4_e1 = *((domain_as.pml4_phys() as *const u64).add(1));
             serial_println!(
-                "COSM-CPL3: PROBE FAIL map_code={:?} va=0x{:x} pml4[1]=0x{:x} pml4=0x{:x}",
+                "COSM-CPL3: {} FAIL map_code={:?} va=0x{:x} pml4[1]=0x{:x} pml4=0x{:x}",
+                label,
                 e,
                 USER_CODE_VA,
                 pml4_e1,
                 domain_as.pml4_phys()
             );
-            return;
+            return None;
         }
         if let Err(e) = domain_as.map_user_page_4k(USER_DATA_VA, data_pa, UserPageProt::ReadWrite) {
-            serial_println!("COSM-CPL3: PROBE FAIL map_data={:?}", e);
-            return;
+            serial_println!("COSM-CPL3: {} FAIL map_data={:?}", label, e);
+            return None;
         }
     }
 
@@ -345,23 +343,103 @@ pub fn run_probe() {
         );
     }
 
-    let syscall_ok = SYSCALL_OK.load(Ordering::SeqCst);
+    // Reclaim user mappings from this isolated domain address space.
+    unsafe {
+        let _ = domain_as.unmap_user_page_4k(USER_CODE_VA);
+        let _ = domain_as.unmap_user_page_4k(USER_DATA_VA);
+    }
+
+    let ok = SYSCALL_OK.load(Ordering::SeqCst);
     let fault_ok = FAULT_CONTAINED.load(Ordering::SeqCst);
     let status = LAST_REPLY_STATUS.load(Ordering::SeqCst) as u32 as i32;
     let epoch = LAST_REPLY_EPOCH.load(Ordering::SeqCst);
+    if !ok {
+        return Some((status, epoch, false));
+    }
+    Some((status, epoch, fault_ok))
+}
+
+pub fn run_probe() {
+    serial_println!("COSM-CPL3: PROBE START");
+
+    unsafe {
+        let mut cur_cr3: u64;
+        asm!("mov {}, cr3", out(reg) cur_cr3, options(nomem, nostack, preserves_flags));
+        SAVED_KERNEL_CR3 = cur_cr3;
+        SYSCALL_KSTACK_TOP =
+            (core::ptr::addr_of!(SYSCALL_KSTACK) as u64 + KSTACK_SIZE as u64) & !0xFu64;
+        enable_syscall_msrs();
+    }
+
+    interrupts::set_user_fault_handler(Some(probe_user_fault_handler));
+
+    let (d1_status, d1_epoch, d1_fault) = match run_single_domain("DOMAIN1", PROBE_DOMAIN_EPOCH) {
+        Some(v) => v,
+        None => {
+            interrupts::set_user_fault_handler(None);
+            return;
+        }
+    };
     serial_println!(
-        "COSM-CPL3: SYSCALL_REPLY status={} epoch=0x{:x} faults={}",
-        status,
-        epoch,
+        "COSM-CPL3: DOMAIN1 SYSCALL_REPLY status={} epoch=0x{:x} faults={}",
+        d1_status,
+        d1_epoch,
         interrupts::user_fault_count()
     );
-    if syscall_ok && fault_ok {
-        serial_println!("COSM-CPL3: PROBE PASS syscall_ok=1 fault_contained=1 kernel_alive=1");
+
+    // Independent recovery: advance domain_epoch to invalidate stale domain references.
+    let new_domain_epoch = PROBE_DOMAIN_EPOCH + 1;
+    CURRENT_DOMAIN_EPOCH.store(new_domain_epoch, Ordering::SeqCst);
+    serial_println!(
+        "COSM-CPL3: DOMAIN1 RECOVERED old_epoch={} new_epoch={}",
+        PROBE_DOMAIN_EPOCH,
+        new_domain_epoch
+    );
+
+    // Verify stale domain_epoch is rejected fail-closed with STATUS_ACCESS_DENIED.
+    let stale_req = build_query_header(PROBE_BOOT_EPOCH, PROBE_DOMAIN_EPOCH, 2);
+    let mut stale_reply = [0u8; 64];
+    let ctx = KernelCallContext {
+        boot_epoch: PROBE_BOOT_EPOCH,
+        domain_epoch: new_domain_epoch,
+        authority_epoch: PROBE_AUTHORITY_EPOCH,
+    };
+    let n = dispatch_tuff_call(&ctx, &stale_req, &mut stale_reply);
+    let stale_status = if n >= 12 {
+        i32::from_le_bytes([stale_reply[8], stale_reply[9], stale_reply[10], stale_reply[11]])
+    } else {
+        0
+    };
+    serial_println!("COSM-CPL3: STALE_EPOCH_REJECTED status={}", stale_status);
+    let stale_rejected = stale_status == (0xC000_0022u32 as i32);
+
+    // Launch Domain #2 cleanly under the new domain_epoch.
+    let (d2_status, d2_epoch, d2_fault) = match run_single_domain("DOMAIN2", new_domain_epoch) {
+        Some(v) => v,
+        None => {
+            interrupts::set_user_fault_handler(None);
+            return;
+        }
+    };
+    serial_println!(
+        "COSM-CPL3: DOMAIN2 SYSCALL_REPLY status={} epoch=0x{:x} faults={}",
+        d2_status,
+        d2_epoch,
+        interrupts::user_fault_count()
+    );
+
+    let d1_ok = d1_status == 0 && d1_epoch == PROBE_AUTHORITY_EPOCH && d1_fault;
+    let d2_ok = d2_status == 0 && d2_epoch == PROBE_AUTHORITY_EPOCH && d2_fault;
+    if d1_ok && stale_rejected && d2_ok {
+        serial_println!(
+            "COSM-CPL3: PROBE PASS syscall_ok=1 fault_contained=1 recovered=1 stale_rejected=1 domain2_ok=1 kernel_alive=1"
+        );
     } else {
         serial_println!(
-            "COSM-CPL3: PROBE FAIL syscall_ok={} fault_contained={}",
-            syscall_ok as u8,
-            fault_ok as u8
+            "COSM-CPL3: PROBE FAIL d1_ok={} stale_rejected={} d2_ok={}",
+            d1_ok as u8,
+            stale_rejected as u8,
+            d2_ok as u8
         );
     }
     interrupts::set_user_fault_handler(None);
